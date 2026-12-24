@@ -7,8 +7,11 @@ use log::{debug, info};
 use reqwest::Client;
 
 pub mod config;
+pub mod event_group;
+pub mod ical;
 pub mod ics_parser;
 pub mod nextcloud;
+pub mod plan;
 
 fn get_synced_uids(events: &HashMap<String, Event>) -> HashSet<String> {
     events
