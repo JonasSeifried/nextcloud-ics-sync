@@ -1,215 +1,761 @@
-use std::collections::{HashMap, HashSet};
+//! CalDAV requests. See docs/design.md, rules 3, 5 and 11.
 
-use anyhow::{Context, Result};
-use reqwest::{Client, StatusCode};
-use serde_xml_rs::from_str;
+use std::cell::Cell;
+use std::future::Future;
 
-use futures::future::try_join_all;
-use icalendar::{Calendar, CalendarComponent, Component, Event};
-use log::{debug, info};
+use anyhow::{Context, Result, bail};
+use futures::{StreamExt, stream};
+use log::{debug, warn};
+use reqwest::{Method, RequestBuilder, StatusCode};
 
-use super::{models::Multistatus, utils};
+use super::models::Multistatus;
+use crate::config::Account;
+use crate::event_group::{ServerGroup, is_valid_key, server_groups};
+use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply};
+use crate::ical;
+use crate::plan::{is_ours, may_replace};
 
-pub async fn get_calendar_ids(
-    client: &Client,
-    nextcloud_url: &str,
-    username: &str,
-    password: &str,
-) -> Result<Vec<String>> {
-    let propfind_body = r#"<?xml version="1.0" encoding="UTF-8"?>
-  <d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+  <d:propfind xmlns:d="DAV:">
     <d:prop>
-      <d:displayname/>
-      <cs:getctag/>
       <d:resourcetype/>
-      <d:owner/>
     </d:prop>
   </d:propfind>"#;
 
-    let url = format!("{}/remote.php/dav/calendars/{}/", nextcloud_url, username);
+const MAX_ERROR_BODY_CHARS: usize = 500;
+const MISSING: &str = "already gone or stored under another name";
+const CHANGED: &str = "changed in Nextcloud in the meantime, the next sync tries again";
 
-    let response = client
-        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
-        .basic_auth(username, Some(password))
-        .header("Depth", "1")
-        .header("Content-Type", "application/xml")
-        .body(propfind_body)
-        .send()
-        .await
-        .context("Failed to send PROPFIND request to get calendar IDs")?;
+/// After this many operations in a row that found the server unavailable, a small request checks whether
+/// it really is. If so, the rest is not attempted: retrying every event could take hours.
+const MAX_CONSECUTIVE_OUTAGES: usize = 5;
 
-    let xml_data = response
-        .text()
-        .await
-        .context("Failed to read PROPFIND response body for calendar IDs")?;
-
-    let multistatus = from_str::<Multistatus>(&xml_data)?;
-    let ids = multistatus
-        .responses
-        .iter()
-        .filter(|r| {
-            r.propstats.iter().all(|p| {
-                p.prop
-                    .resourcetype
-                    .as_ref()
-                    .is_some_and(|t| t.calendar_deleted.is_none())
-            })
-        })
-        .filter_map(|r| utils::get_calendar_id_after_username(&r.href, username))
-        .collect();
-    Ok(ids)
+/// What the server did with one event. Not being able to ask it is an `Err`.
+#[derive(Debug)]
+enum Outcome {
+    Done,
+    Failed(String),
+    /// Not done for the given reason, but nothing the user has to fix.
+    Skipped(&'static str),
 }
 
-/// Handles the concurrent upload of multiple events to Nextcloud.
-pub async fn handle_uploads(
-    client: &Client,
-    username: &str,
-    password: &str,
-    base_url: &str,
-    events: Vec<Event>,
-) -> Result<()> {
-    let tasks = events.into_iter().map(|event| {
-        let client = client.clone();
-        let username = username.to_string();
-        let password = password.to_string();
-        let base_url = base_url.to_string();
-
-        tokio::spawn(async move {
-            let uid = event
-                .get_uid()
-                .context("Event is missing a UID, cannot upload.")?;
-            // URL-encode the UID for the path segment.
-            let upload_url = format!("{}{}.ics", base_url, uid);
-
-            let event_calendar = Calendar::new().push(event.clone()).done();
-            let event_content = event_calendar.to_string();
-
-            let request = client
-                .put(&upload_url)
-                .basic_auth(&username, Some(&password))
-                .header("Content-Type", "text/calendar")
-                .body(event_content.clone())
-                .build()?;
-
-            let response = client
-                .execute(request)
-                .await
-                .with_context(|| format!("Failed to upload event with UID: {}", uid))?;
-
-            match response.status() {
-                StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                    debug!("-> Upload successful for UID: {}", uid);
-                    Ok(())
-                }
-                _ => {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-
-                    Err(anyhow::anyhow!(
-                        "Upload failed for UID {} with status {} and body of:\n{}",
-                        uid,
-                        status,
-                        body
-                    ))
-                }
-            }
-        })
-    });
-
-    try_join_all(tasks)
-        .await?
-        .into_iter()
-        .collect::<Result<()>>()?;
-
-    Ok(())
+pub struct Upload<'a> {
+    pub key: &'a str,
+    pub body: String,
+    /// The calendar has no event with this UID.
+    pub is_new: bool,
 }
 
-/// Handles the concurrent deletion of multiple events from Nextcloud.
-pub async fn handle_deletes(
-    client: &Client,
-    username: &str,
-    password: &str,
-    nextcloud_calendar_url: &str,
-    uids: HashSet<String>,
-) -> Result<()> {
-    if uids.is_empty() {
-        info!("No events to delete.");
-        return Ok(());
+/// Result of a batch of uploads or deletes.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub done: usize,
+    pub skipped: usize,
+    pub failures: Vec<String>,
+    /// The server became unavailable, so no further events were attempted.
+    pub unavailable: bool,
+    pub not_attempted: usize,
+}
+
+/// What is stored under the file name of a key.
+enum Stored {
+    /// The event we may change, with its ETag if the server sends one.
+    Ours(Option<String>),
+    Missing,
+    Other,
+    Unreadable(String),
+}
+
+pub struct Nextcloud<'a> {
+    http: Http,
+    account: &'a Account,
+    feed_id: Option<&'a str>,
+}
+
+impl<'a> Nextcloud<'a> {
+    pub fn new(http: Http, account: &'a Account, feed_id: Option<&'a str>) -> Self {
+        Self {
+            http,
+            account,
+            feed_id,
+        }
     }
 
-    info!("Deleting {} events...", uids.len());
+    pub async fn calendar_ids(&self) -> Result<Vec<String>> {
+        let Account { url, username, .. } = self.account;
+        let calendars_url = format!("{url}/remote.php/dav/calendars/{username}/");
+        let request = self.propfind(&calendars_url, "1")?;
+        let xml = self
+            .http
+            .send(request)
+            .await
+            .and_then(Reply::into_body)
+            .context("Failed to fetch the calendar list, check the NEXTCLOUD_* variables")?;
+        let multistatus: Multistatus = serde_xml_rs::from_reader(xml.as_slice())
+            .context("Failed to parse the calendar list")?;
 
-    let tasks = uids.into_iter().map(|uid| {
-        let client = client.clone();
-        let username = username.to_string();
-        let password = password.to_string();
-        let nextcloud_calendar_url = nextcloud_calendar_url.to_string();
-
-        tokio::spawn(async move {
-            let delete_url = format!("{}{}.ics", nextcloud_calendar_url, uid);
-
-            let response = client
-                .delete(&delete_url)
-                .basic_auth(&username, Some(&password))
-                .send()
-                .await
-                .context(format!("Failed to delete event with UID: {}", uid))?;
-
-            match response.status() {
-                StatusCode::OK | StatusCode::NO_CONTENT => {
-                    debug!("-> Deletion successful for UID: {}", uid);
-                    Ok(())
-                }
-                _ => {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-
-                    Err(anyhow::anyhow!(
-                        "Deletion failed for UID {} with status {} and body of:\n{}",
-                        uid,
-                        status,
-                        body
-                    ))
-                }
-            }
-        })
-    });
-
-    try_join_all(tasks)
-        .await?
-        .into_iter()
-        .collect::<Result<()>>()?;
-
-    info!("Deleted!");
-
-    Ok(())
-}
-
-pub fn should_skip(source_event: &Event, existing_event: &Event) -> bool {
-    match (
-        source_event.get_last_modified(),
-        existing_event.get_last_modified(),
-    ) {
-        (Some(source_ts), Some(existing_ts)) => source_ts == existing_ts,
-        _ => false,
+        Ok(multistatus
+            .responses
+            .iter()
+            .filter(|response| response.is_available())
+            .filter_map(|response| calendar_id(&response.href, username))
+            .collect())
     }
-}
 
-pub fn extract_events(calendar: Calendar, process_events: bool) -> HashMap<String, Event> {
-    calendar
-        .components
-        .into_iter()
-        .filter_map(|component| {
-            if let CalendarComponent::Event(event) = component {
-                let event = if process_events {
-                    utils::process_event(event)
+    /// iCalendar data of all events in the calendar.
+    pub async fn export(&self, calendar_url: &str) -> Result<Vec<u8>> {
+        let request = self
+            .request(Method::GET, &format!("{calendar_url}?export"))
+            .timeout(DOWNLOAD_TIMEOUT);
+        self.http
+            .send(request)
+            .await
+            .and_then(Reply::into_body)
+            .with_context(|| format!("Failed to download the calendar {calendar_url}"))
+    }
+
+    pub async fn upload_all<'e>(
+        &self,
+        calendar_url: &str,
+        events: impl ExactSizeIterator<Item = Upload<'e>>,
+        max_concurrent: usize,
+    ) -> Tally {
+        let tasks = events.map(|event| async move {
+            let action = format!("Upload of {}", event.key);
+            (action, self.upload(calendar_url, event).await)
+        });
+        self.run_all(calendar_url, tasks, max_concurrent).await
+    }
+
+    pub async fn delete_all(
+        &self,
+        calendar_url: &str,
+        keys: &[String],
+        max_concurrent: usize,
+    ) -> Tally {
+        let tasks = keys.iter().map(|key| async move {
+            let result = self.delete(calendar_url, key).await;
+            (format!("Deletion of {key}"), result)
+        });
+        self.run_all(calendar_url, tasks, max_concurrent).await
+    }
+
+    async fn run_all<F>(
+        &self,
+        calendar_url: &str,
+        tasks: impl ExactSizeIterator<Item = F>,
+        max_concurrent: usize,
+    ) -> Tally
+    where
+        F: Future<Output = (String, Result<Outcome>)>,
+    {
+        let total = tasks.len();
+        let outages = Cell::new(0);
+        let unavailable = Cell::new(false);
+        let (outages, unavailable) = (&outages, &unavailable);
+        // Operations already running are always finished, since the server may have done them.
+        let tasks = tasks
+            .take_while(|_| !unavailable.get())
+            .map(|task| async move {
+                let (action, result) = task.await;
+                outages.set(if result.is_err() {
+                    outages.get() + 1
                 } else {
-                    event
-                };
-                event.clone().get_uid().map(|uid| (uid.to_string(), event))
-            } else {
-                None
+                    0
+                });
+                if outages.get() == MAX_CONSECUTIVE_OUTAGES {
+                    // Single events can cause these errors on every sync. They must not block the others.
+                    if self.is_available(calendar_url).await {
+                        outages.set(0);
+                    } else {
+                        unavailable.set(true);
+                    }
+                }
+                (action, result)
+            });
+
+        let mut results = stream::iter(tasks).buffer_unordered(max_concurrent);
+        let mut tally = Tally::default();
+        while let Some((action, result)) = results.next().await {
+            match result {
+                Ok(Outcome::Done) => {
+                    debug!("{action} succeeded");
+                    tally.done += 1;
+                }
+                Ok(Outcome::Skipped(reason)) => {
+                    warn!("{action} skipped: {reason}");
+                    tally.skipped += 1;
+                }
+                Ok(Outcome::Failed(reason)) => {
+                    tally.failures.push(format!("{action} failed: {reason}"));
+                }
+                Err(error) => tally.failures.push(format!("{action} failed: {error:#}")),
             }
+        }
+        tally.unavailable = unavailable.get();
+        tally.not_attempted = total - tally.done - tally.skipped - tally.failures.len();
+        tally
+    }
+
+    async fn is_available(&self, calendar_url: &str) -> bool {
+        let Ok(request) = self.propfind(calendar_url, "0") else {
+            return false;
+        };
+        let reply = self.http.send(request).await;
+        reply.is_ok_and(|reply| check_available(&reply).is_ok())
+    }
+
+    async fn upload(&self, calendar_url: &str, event: Upload<'_>) -> Result<Outcome> {
+        let Some(url) = resource_url(calendar_url, event.key) else {
+            return Ok(Outcome::Failed("invalid key".to_string()));
+        };
+        let mut request = self
+            .change_request(Method::PUT, &url)
+            .header("Content-Type", "text/calendar; charset=utf-8")
+            .body(event.body);
+        if event.is_new {
+            // The export does not show file names: an event with another UID may use ours.
+            request = request.header("If-None-Match", "*");
+        } else {
+            match self.stored(&url, event.key, may_replace).await? {
+                Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
+                Stored::Ours(None) => {}
+                Stored::Missing | Stored::Other => {
+                    return Ok(Outcome::Skipped(
+                        "the event is stored under another name or now belongs to another feed",
+                    ));
+                }
+                Stored::Unreadable(reason) => return Ok(Outcome::Failed(reason)),
+            }
+        }
+        let reply = self.http.send(request).await?;
+        match reply.status {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(Outcome::Done),
+            StatusCode::PRECONDITION_FAILED if event.is_new => Ok(Outcome::Skipped(
+                "already uploaded, or another event is stored under this name",
+            )),
+            StatusCode::PRECONDITION_FAILED => Ok(Outcome::Skipped(CHANGED)),
+            _ if is_uid_conflict(&reply) => Ok(Outcome::Skipped(
+                "an event with this UID is stored under another name",
+            )),
+            _ => failed(&reply),
+        }
+    }
+
+    async fn delete(&self, calendar_url: &str, key: &str) -> Result<Outcome> {
+        let Some(url) = resource_url(calendar_url, key) else {
+            return Ok(Outcome::Skipped("the UID was not written by this tool"));
+        };
+        let mut request = self
+            .change_request(Method::DELETE, &url)
+            .header("Schedule-Reply", "F");
+        match self.stored(&url, key, is_ours).await? {
+            Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
+            Stored::Ours(None) => {}
+            Stored::Missing => return Ok(Outcome::Skipped(MISSING)),
+            Stored::Other => {
+                return Ok(Outcome::Skipped(
+                    "another event is stored under this name, or it now belongs to another feed",
+                ));
+            }
+            Stored::Unreadable(reason) => return Ok(Outcome::Failed(reason)),
+        }
+        let reply = self.http.send(request).await?;
+        match reply.status {
+            StatusCode::OK | StatusCode::NO_CONTENT => Ok(Outcome::Done),
+            StatusCode::NOT_FOUND => Ok(Outcome::Skipped(MISSING)),
+            StatusCode::PRECONDITION_FAILED => Ok(Outcome::Skipped(CHANGED)),
+            _ => failed(&reply),
+        }
+    }
+
+    /// Looks before replacing or deleting: the export does not show file names, so another event could
+    /// use this one. Another feed may also have adopted the event since the export.
+    async fn stored(
+        &self,
+        url: &str,
+        key: &str,
+        may_change: fn(&ServerGroup, Option<&str>) -> bool,
+    ) -> Result<Stored> {
+        let reply = self.http.send(self.request(Method::GET, url)).await?;
+        if reply.status == StatusCode::NOT_FOUND {
+            return Ok(Stored::Missing);
+        }
+        if !reply.status.is_success() {
+            check_available(&reply)?;
+            return Ok(Stored::Unreadable(describe(&reply)));
+        }
+        let is_ours = ical::parse_bytes(&reply.body).is_ok_and(|calendars| {
+            let groups = server_groups(&calendars);
+            groups
+                .get(key)
+                .is_some_and(|group| may_change(group, self.feed_id))
+        });
+        Ok(if is_ours {
+            // Nextcloud's ETags are strong, but proxies may mark them as weak, which would never match.
+            let etag = reply.etag.as_deref();
+            Stored::Ours(etag.map(|etag| etag.trim_start_matches("W/").to_string()))
+        } else {
+            Stored::Other
         })
-        .collect()
+    }
+
+    /// Without the header, Nextcloud mails a cancellation to all attendees when an event uploaded by
+    /// version 1.0.1 is replaced or deleted.
+    fn change_request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.request(method, url).header("x-nc-scheduling", "false")
+    }
+
+    fn propfind(&self, url: &str, depth: &str) -> Result<RequestBuilder> {
+        Ok(self
+            .request(Method::from_bytes(b"PROPFIND")?, url)
+            .header("Depth", depth)
+            .header("Content-Type", "application/xml")
+            .body(PROPFIND_BODY))
+    }
+
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.http
+            .request(method, url)
+            .basic_auth(&self.account.username, Some(&self.account.password))
+    }
+}
+
+/// Keys are already percent-encoded. Anything else could address another resource: `#` as key would
+/// delete the whole calendar.
+fn resource_url(calendar_url: &str, key: &str) -> Option<String> {
+    is_valid_key(key).then(|| format!("{calendar_url}{key}.ics"))
+}
+
+/// Current Nextcloud versions send 409 with a `no-uid-conflict` element, older ones 400 with only a message.
+fn is_uid_conflict(reply: &Reply) -> bool {
+    let body = String::from_utf8_lossy(&reply.body).to_lowercase();
+    let has_message = matches!(reply.status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT)
+        && body.contains("uid already exists");
+    has_message || (reply.status.is_client_error() && body.contains("no-uid-conflict"))
+}
+
+fn failed(reply: &Reply) -> Result<Outcome> {
+    check_available(reply)?;
+    Ok(Outcome::Failed(describe(reply)))
+}
+
+/// 500 does not count as unavailable: Nextcloud also answers it for single broken events.
+fn check_available(reply: &Reply) -> Result<()> {
+    match reply.status {
+        StatusCode::BAD_GATEWAY
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::GATEWAY_TIMEOUT
+        | StatusCode::TOO_MANY_REQUESTS => bail!(describe(reply)),
+        _ => Ok(()),
+    }
+}
+
+fn describe(reply: &Reply) -> String {
+    let body = String::from_utf8_lossy(&reply.body);
+    let body: String = body.trim().chars().take(MAX_ERROR_BODY_CHARS).collect();
+    format!("status {}: {body}", reply.status)
+}
+
+/// Last path segment of a calendar's href, still percent-encoded. None for the calendar home itself.
+fn calendar_id(href: &str, username: &str) -> Option<String> {
+    let encoded = urlencoding::encode(username);
+    [username, encoded.as_ref()]
+        .iter()
+        .find_map(|name| href.split_once(&format!("/calendars/{name}/")))
+        .map(|(_, id)| id.trim_matches('/').to_string())
+        .filter(|id| !id.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::test_http;
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{any, basic_auth, body_string, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn account(server: &MockServer) -> Account {
+        Account {
+            url: server.uri(),
+            username: "alice".to_string(),
+            password: "pw".to_string(),
+        }
+    }
+
+    async fn answering(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn stored_event(uid: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("ETag", "\"tag\"")
+            .set_body_string(format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{uid}\nX-SYNCED:TRUE\nEND:VEVENT\nEND:VCALENDAR\n"
+            ))
+    }
+
+    /// Holds our event under every name and gives the same answer to all writes.
+    async fn answering_writes(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(|request: &wiremock::Request| {
+                let name = request.url.path().rsplit('/').next().unwrap();
+                stored_event(name.trim_end_matches(".ics"))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn write(server: &MockServer, key: &str, body: &str, is_new: bool) -> Tally {
+        let body = body.to_string();
+        Nextcloud::new(test_http(), &account(server), None)
+            .upload_all(
+                &format!("{}/cal/", server.uri()),
+                std::iter::once(Upload { key, body, is_new }),
+                4,
+            )
+            .await
+    }
+
+    async fn upload(server: &MockServer, key: &str, body: &str) -> Tally {
+        write(server, key, body, true).await
+    }
+
+    async fn delete(server: &MockServer, keys: &[&str], max_concurrent: usize) -> Tally {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        Nextcloud::new(test_http(), &account(server), None)
+            .delete_all(&format!("{}/cal/", server.uri()), &keys, max_concurrent)
+            .await
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_encode_the_key_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/cal/a%40b%20c.ics"))
+            .and(basic_auth("alice", "pw"))
+            .and(body_string("text"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tally = upload(&server, "a%40b%20c", "text").await;
+        assert_eq!((tally.done, tally.failures.len()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn every_attempt_suppresses_scheduling() {
+        let server = answering_writes(ResponseTemplate::new(503)).await;
+        upload(&server, "a", "body").await;
+        delete(&server, &["a"], 4).await;
+
+        let mut requests = server.received_requests().await.unwrap();
+        requests.retain(|request| request.method.as_str() != "GET");
+        let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["PUT", "PUT", "PUT", "DELETE", "DELETE", "DELETE"]);
+        for request in requests {
+            assert_eq!(request.headers["x-nc-scheduling"], "false");
+            if request.method.as_str() == "DELETE" {
+                assert_eq!(request.headers["schedule-reply"], "F");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uid_conflict_is_skipped() {
+        let current = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <s:exception>OCA\DAV\Exception\UidConflict</s:exception>
+  <s:message></s:message>
+  <cal:no-uid-conflict/>
+</d:error>"#;
+        let older = "<s:message>Calendar object with uid already exists in this calendar collection.</s:message>";
+        for (status, body) in [(409, current), (400, older), (409, older)] {
+            let server = answering(ResponseTemplate::new(status).set_body_string(body)).await;
+            let tally = upload(&server, "a", "body").await;
+            assert_eq!((tally.skipped, tally.failures.len()), (1, 0), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_upload_errors_fail() {
+        for (status, body) in [
+            (400, "Validation error in iCalendar"),
+            (409, ""),
+            (301, ""),
+            (500, "uid already exists"),
+        ] {
+            let server = answering(ResponseTemplate::new(status).set_body_string(body)).await;
+            let tally = upload(&server, "a", "body").await;
+            assert_eq!((tally.skipped, tally.failures.len()), (0, 1), "{status}");
+            assert!(tally.failures[0].contains(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_failed_delete_does_not_stop_the_others() {
+        let server = MockServer::start().await;
+        for (name, status) in [("a", 403), ("b", 404), ("c", 204), ("d", 204)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/cal/{name}.ics")))
+                .respond_with(stored_event(name))
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path(format!("/cal/{name}.ics")))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let tally = delete(&server, &["a", "b", "c", "d"], 1).await;
+        assert_eq!((tally.done, tally.skipped), (2, 1));
+        assert_eq!(tally.failures.len(), 1);
+        assert!(tally.failures[0].contains("Deletion of a"));
+    }
+
+    #[tokio::test]
+    async fn uids_that_are_no_keys_never_reach_the_server() {
+        let server = answering(ResponseTemplate::new(204)).await;
+        let keys = ["", "#", "?x", "../other/a", "..%2fa", "a b", "%64entist"];
+        let tally = delete(&server, &keys, 4).await;
+        assert_eq!(tally.skipped, keys.len());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrency_is_limited() {
+        let delay = Duration::from_millis(100);
+        let server = answering_writes(ResponseTemplate::new(204).set_delay(delay)).await;
+        let start = Instant::now();
+        let tally = delete(&server, &["1", "2", "3", "4", "5", "6"], 2).await;
+        assert_eq!(tally.done, 6);
+        assert!(start.elapsed() >= delay * 3);
+    }
+
+    #[tokio::test]
+    async fn changes_only_the_event_it_has_seen() {
+        let server = answering_writes(ResponseTemplate::new(412)).await;
+        assert_eq!(write(&server, "a", "body", false).await.skipped, 1);
+        assert_eq!(delete(&server, &["a"], 1).await.skipped, 1);
+        for request in server.received_requests().await.unwrap() {
+            if request.method.as_str() != "GET" {
+                assert_eq!(request.headers["if-match"], "\"tag\"");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn never_changes_another_event_under_our_name() {
+        let own = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\nEND:VCALENDAR";
+        for (response, skipped) in [
+            (stored_event("other"), 1),
+            (ResponseTemplate::new(200).set_body_string(own), 1),
+            (ResponseTemplate::new(200).set_body_string("<html>"), 1),
+            (ResponseTemplate::new(404), 1),
+            (ResponseTemplate::new(403), 0),
+        ] {
+            let server = answering(response).await;
+            for tally in [
+                write(&server, "a", "body", false).await,
+                delete(&server, &["a"], 1).await,
+            ] {
+                assert_eq!((tally.done, tally.skipped), (0, skipped));
+                assert_eq!(tally.failures.len(), 1 - skipped);
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_the_server_is_unavailable() {
+        let keys: Vec<String> = (0..50).map(|n| n.to_string()).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        for (status, unavailable) in [(503, true), (500, false), (403, false)] {
+            let server = answering(ResponseTemplate::new(status)).await;
+            let tally = delete(&server, &keys, 1).await;
+            assert_eq!(tally.unavailable, unavailable, "{status}");
+            let failed = if unavailable {
+                MAX_CONSECUTIVE_OUTAGES
+            } else {
+                50
+            };
+            assert_eq!(tally.failures.len(), failed, "{status}");
+            assert_eq!(tally.not_attempted, 50 - failed, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn events_that_always_fail_do_not_block_the_others() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/cal/"))
+            .respond_with(ResponseTemplate::new(207))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/cal/good.ics"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let keys = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "good"];
+        let tally = delete(&server, &keys, 1).await;
+        assert!(!tally.unavailable);
+        assert_eq!((tally.failures.len(), tally.skipped), (10, 1));
+        assert_eq!(tally.not_attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn finishes_running_requests_before_giving_up() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cal/slow.ics"))
+            .respond_with(stored_event("slow"))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/cal/slow.ics"))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_millis(700)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let mut keys = vec!["slow"];
+        keys.extend(["x"; 100]);
+        let tally = delete(&server, &keys, 2).await;
+        assert!(tally.unavailable);
+        assert_eq!(tally.done, 1);
+        assert!(tally.not_attempted > 0);
+        assert_eq!(tally.failures.len() + tally.not_attempted, 100);
+    }
+
+    #[tokio::test]
+    async fn checks_the_feed_again_before_changing_an_event() {
+        // (feed of the stored event, our feed, may replace, may delete)
+        for (stored, ours, replace, remove) in [
+            (Some("home"), None, 0, 0),
+            (Some("home"), Some("work"), 0, 0),
+            (Some("work"), Some("work"), 1, 1),
+            (None, Some("work"), 1, 0),
+            (None, None, 1, 1),
+        ] {
+            let tag = stored.map_or(String::new(), |id| format!("X-NC-ICS-SYNC-FEED:{id}\n"));
+            let event = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nX-SYNCED:TRUE\n{tag}END:VEVENT\nEND:VCALENDAR"
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(event))
+                .mount(&server)
+                .await;
+            for (verb, expected) in [("PUT", replace), ("DELETE", remove)] {
+                Mock::given(method(verb))
+                    .respond_with(ResponseTemplate::new(204))
+                    .expect(expected)
+                    .mount(&server)
+                    .await;
+            }
+            let account = account(&server);
+            let nextcloud = Nextcloud::new(test_http(), &account, ours);
+            let url = format!("{}/cal/", server.uri());
+            let upload = Upload {
+                key: "a",
+                body: "body".to_string(),
+                is_new: false,
+            };
+            let uploads = nextcloud.upload_all(&url, std::iter::once(upload), 1);
+            assert_eq!(uploads.await.done as u64, replace, "{stored:?} {ours:?}");
+            let deletes = nextcloud.delete_all(&url, &["a".to_string()], 1).await;
+            assert_eq!(deletes.done as u64, remove, "{stored:?} {ours:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn weak_etags_still_protect_the_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(stored_event("a").insert_header("ETag", "W/\"tag\""))
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::header("If-Match", "\"tag\""))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert_eq!(write(&server, "a", "body", false).await.done, 1);
+        assert_eq!(delete(&server, &["a"], 1).await.done, 1);
+    }
+
+    #[tokio::test]
+    async fn export_url() {
+        let server = answering(ResponseTemplate::new(200).set_body_string("text")).await;
+        let body = Nextcloud::new(test_http(), &account(&server), None)
+            .export(&format!("{}/cal/", server.uri()))
+            .await;
+        assert_eq!(body.unwrap(), b"text");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[0].url.path(), "/cal/");
+        assert_eq!(requests[0].url.query(), Some("export"));
+    }
+
+    #[tokio::test]
+    async fn calendar_list() {
+        let response = |name: &str, resource_type: &str| {
+            format!(
+                "<d:response><d:href>/remote.php/dav/calendars/alice/{name}</d:href>\
+                 <d:propstat><d:prop><d:resourcetype>{resource_type}</d:resourcetype></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        let xml = format!(
+            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+             xmlns:x1=\"http://nextcloud.com/ns\">{}{}{}</d:multistatus>",
+            response("", "<d:collection/>"),
+            response("work/", "<d:collection/>"),
+            response("old/", "<x1:deleted-calendar/>"),
+        );
+        let server = answering(ResponseTemplate::new(207).set_body_string(xml)).await;
+        let ids = Nextcloud::new(test_http(), &account(&server), None)
+            .calendar_ids()
+            .await;
+        assert_eq!(ids.unwrap(), ["work"]);
+    }
+
+    #[tokio::test]
+    async fn calendar_list_reports_unauthorized() {
+        let server = answering(ResponseTemplate::new(401).set_body_string("<d:error/>")).await;
+        let ids = Nextcloud::new(test_http(), &account(&server), None)
+            .calendar_ids()
+            .await;
+        let error = format!("{:?}", ids.unwrap_err());
+        assert!(error.contains("401"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn calendar_id_from_href() {
+        let href = "/remote.php/dav/calendars/a%20b/work/";
+        assert_eq!(calendar_id(href, "a b").as_deref(), Some("work"));
+        assert_eq!(calendar_id("/remote.php/dav/calendars/x/", "x"), None);
+    }
 }
