@@ -92,16 +92,15 @@ impl Http {
 }
 
 impl Reply {
-    /// Body of a successful response, strictly UTF-8.
-    pub fn into_text(self) -> Result<String> {
+    /// Body of a successful response.
+    pub fn into_body(self) -> Result<Vec<u8>> {
         if self.status.is_redirection() {
             bail!("Unexpected redirect (status {})", self.status);
         }
         if !self.status.is_success() {
             bail!("Server answered with status {}", self.status);
         }
-        String::from_utf8(self.body)
-            .map_err(|error| anyhow!("Invalid UTF-8: {}", error.utf8_error()))
+        Ok(self.body)
     }
 }
 
@@ -211,7 +210,7 @@ mod tests {
             .mount(&server)
             .await;
         let reply = get(&test_http(), &server.uri()).await.unwrap();
-        assert_eq!(reply.into_text().unwrap(), "ok");
+        assert_eq!(reply.into_body().unwrap(), b"ok");
     }
 
     #[tokio::test]

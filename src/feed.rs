@@ -10,7 +10,7 @@ pub async fn download(
     url: &Url,
     username: Option<&str>,
     password: Option<&str>,
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     let mut request_url = url.clone();
     if username.is_some() {
         // Otherwise reqwest would send a second Authorization header.
@@ -24,7 +24,7 @@ pub async fn download(
 
     http.send(request)
         .await
-        .and_then(Reply::into_text)
+        .and_then(Reply::into_body)
         .with_context(|| format!("Failed to download the feed from {}", display_url(url)))
 }
 
@@ -49,27 +49,23 @@ mod tests {
 
     #[tokio::test]
     async fn credentials_from_variables_or_url() {
-        let (_server, mut url) = server(ResponseTemplate::new(200).set_body_string("ü")).await;
-        let text = download(&test_http(), &url, Some("bob"), Some("pw")).await;
-        assert_eq!(text.unwrap(), "ü");
+        let (_server, mut url) = server(ResponseTemplate::new(200).set_body_bytes(b"\xc3")).await;
+        let body = download(&test_http(), &url, Some("bob"), Some("pw")).await;
+        assert_eq!(body.unwrap(), b"\xc3");
 
         url.set_username("bob").unwrap();
         url.set_password(Some("pw")).unwrap();
-        let text = download(&test_http(), &url, None, None).await;
-        assert_eq!(text.unwrap(), "ü");
+        let body = download(&test_http(), &url, None, None).await;
+        assert_eq!(body.unwrap(), b"\xc3");
     }
 
     #[tokio::test]
     async fn errors_are_redacted() {
-        for response in [
-            ResponseTemplate::new(403).set_body_string("no secret"),
-            ResponseTemplate::new(200).set_body_bytes(b"secret \xff".to_vec()),
-        ] {
-            let (_server, url) = server(response).await;
-            let error = download(&test_http(), &url, Some("bob"), Some("pw")).await;
-            let error = format!("{:?}", error.unwrap_err());
-            assert!(error.contains("http://127.0.0.1"), "{error}");
-            assert!(!error.contains("secret"), "{error}");
-        }
+        let response = ResponseTemplate::new(403).set_body_string("no secret");
+        let (_server, url) = server(response).await;
+        let error = download(&test_http(), &url, Some("bob"), Some("pw")).await;
+        let error = format!("{:?}", error.unwrap_err());
+        assert!(error.contains("http://127.0.0.1"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 }

@@ -62,10 +62,10 @@ impl<'a> Nextcloud<'a> {
             .http
             .send(request)
             .await
-            .and_then(Reply::into_text)
+            .and_then(Reply::into_body)
             .context("Failed to fetch the calendar list, check the NEXTCLOUD_* variables")?;
-        let multistatus: Multistatus =
-            serde_xml_rs::from_str(&xml).context("Failed to parse the calendar list")?;
+        let multistatus: Multistatus = serde_xml_rs::from_reader(xml.as_slice())
+            .context("Failed to parse the calendar list")?;
 
         Ok(multistatus
             .responses
@@ -75,13 +75,13 @@ impl<'a> Nextcloud<'a> {
             .collect())
     }
 
-    /// Text of all events in the calendar.
-    pub async fn export(&self, calendar_url: &str) -> Result<String> {
+    /// iCalendar data of all events in the calendar.
+    pub async fn export(&self, calendar_url: &str) -> Result<Vec<u8>> {
         let request = self.request(Method::GET, &format!("{calendar_url}?export"));
         self.http
             .send(request)
             .await
-            .and_then(Reply::into_text)
+            .and_then(Reply::into_body)
             .with_context(|| format!("Failed to download the calendar {calendar_url}"))
     }
 
@@ -353,10 +353,10 @@ mod tests {
     #[tokio::test]
     async fn export_url() {
         let server = answering(ResponseTemplate::new(200).set_body_string("text")).await;
-        let text = Nextcloud::new(test_http(), &account(&server))
+        let body = Nextcloud::new(test_http(), &account(&server))
             .export(&format!("{}/cal/", server.uri()))
             .await;
-        assert_eq!(text.unwrap(), "text");
+        assert_eq!(body.unwrap(), b"text");
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests[0].url.path(), "/cal/");
         assert_eq!(requests[0].url.query(), Some("export"));

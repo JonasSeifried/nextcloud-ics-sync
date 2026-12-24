@@ -48,14 +48,14 @@ pub async fn sync_calendar(config: &Config) -> Result<()> {
     let feed_id = config.feed_id.as_deref();
 
     info!("Downloading feed from {}...", display_url(&config.ics_url));
-    let feed_text = feed::download(
+    let feed_data = feed::download(
         &Http::following_redirects()?,
         &config.ics_url,
         config.ics_username.as_deref(),
         config.ics_password.as_deref(),
     )
     .await?;
-    let feed = ical::parse(&feed_text).context("Failed to parse the feed")?;
+    let feed = ical::parse_bytes(&feed_data).context("Failed to parse the feed")?;
     let source = event_group::source_groups(&feed, feed_id);
 
     let server = download_server_groups(&nextcloud, config).await?;
@@ -84,8 +84,8 @@ async fn download_server_groups(
     config: &Config,
 ) -> Result<BTreeMap<String, ServerGroup>> {
     info!("Downloading calendar {}...", config.calendar_url);
-    let text = nextcloud.export(&config.calendar_url).await?;
-    let calendars = ical::parse(&text).context("Failed to parse the Nextcloud calendar")?;
+    let data = nextcloud.export(&config.calendar_url).await?;
+    let calendars = ical::parse_bytes(&data).context("Failed to parse the Nextcloud calendar")?;
     Ok(event_group::server_groups(&calendars))
 }
 
@@ -135,7 +135,7 @@ async fn execute(
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn config(server: &MockServer) -> Config {
@@ -150,6 +150,31 @@ mod tests {
             Some(OsString::from(value))
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn syncs_a_feed_folded_inside_a_character() {
+        let server = MockServer::start().await;
+        let feed = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a@b\nSUMMARY:M\xc3\n \xbcll\nEND:VEVENT\nEND:VCALENDAR";
+        Mock::given(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(feed))
+            .mount(&server)
+            .await;
+        let calendar = "/remote.php/dav/calendars/alice/work/";
+        Mock::given(path(calendar))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("BEGIN:VCALENDAR\nEND:VCALENDAR"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{calendar}a%40b.ics")))
+            .and(body_string_contains("SUMMARY:Müll\r\n"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        sync_calendar(&config(&server)).await.unwrap();
     }
 
     #[tokio::test]
