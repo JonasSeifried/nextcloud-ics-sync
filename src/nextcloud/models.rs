@@ -17,6 +17,16 @@ pub struct Response {
     pub propstats: Vec<Propstat>,
 }
 
+impl Response {
+    /// False for calendars in the trash bin.
+    pub fn is_available(&self) -> bool {
+        self.propstats.iter().all(|propstat| {
+            let resource_type = propstat.prop.resourcetype.as_ref();
+            resource_type.is_some_and(|kind| kind.calendar_deleted.is_none())
+        })
+    }
+}
+
 // --------------------------------------------------
 
 #[derive(Debug, Deserialize, Serialize)]
