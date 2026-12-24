@@ -793,7 +793,6 @@ async fn never_overwrites_a_user_event_with_the_same_uid() {
 
 /// The export does not show file names, so only the server can prevent this.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "known bug: needs If-None-Match on uploads of keys that are not in the export"]
 async fn never_overwrites_a_user_event_stored_under_our_name() {
     let sim = Sim::new(&calendar(&(event("taken", "") + &event("x", "")))).await;
     sim.store("taken", &event("own-uid", "SUMMARY:mine"));

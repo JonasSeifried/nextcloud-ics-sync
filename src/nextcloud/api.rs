@@ -30,6 +30,13 @@ enum Outcome {
     Skipped(&'static str),
 }
 
+pub struct Upload<'a> {
+    pub key: &'a str,
+    pub body: &'a str,
+    /// The calendar has no event with this UID.
+    pub is_new: bool,
+}
+
 /// Result of a batch of uploads or deletes.
 #[derive(Debug, Default)]
 pub struct Tally {
@@ -85,16 +92,15 @@ impl<'a> Nextcloud<'a> {
             .with_context(|| format!("Failed to download the calendar {calendar_url}"))
     }
 
-    /// Uploads `(key, body)` pairs.
     pub async fn upload_all(
         &self,
         calendar_url: &str,
-        events: Vec<(&str, &str)>,
+        events: Vec<Upload<'_>>,
         max_concurrent: usize,
     ) -> Tally {
-        let tasks = events.into_iter().map(|(key, body)| async move {
-            let result = self.upload(calendar_url, key, body).await;
-            (format!("Upload of {key}"), result)
+        let tasks = events.into_iter().map(|event| async move {
+            let result = self.upload(calendar_url, &event).await;
+            (format!("Upload of {}", event.key), result)
         });
         run_all(tasks, max_concurrent).await
     }
@@ -112,15 +118,22 @@ impl<'a> Nextcloud<'a> {
         run_all(tasks, max_concurrent).await
     }
 
-    async fn upload(&self, calendar_url: &str, key: &str, body: &str) -> Result<Outcome> {
-        let url = resource_url(calendar_url, key).context("Invalid key")?;
-        let request = self
+    async fn upload(&self, calendar_url: &str, event: &Upload<'_>) -> Result<Outcome> {
+        let url = resource_url(calendar_url, event.key).context("Invalid key")?;
+        let mut request = self
             .change_request(Method::PUT, &url)
             .header("Content-Type", "text/calendar; charset=utf-8")
-            .body(body.to_string());
+            .body(event.body.to_string());
+        if event.is_new {
+            // The export does not show file names: an event with another UID may use ours.
+            request = request.header("If-None-Match", "*");
+        }
         let reply = self.http.send(request).await?;
         match reply.status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(Outcome::Done),
+            StatusCode::PRECONDITION_FAILED if event.is_new => Ok(Outcome::Skipped(
+                "already uploaded, or another event is stored under this name",
+            )),
             _ if is_uid_conflict(&reply) => Ok(Outcome::Skipped(
                 "an event with this UID is stored under another name",
             )),
@@ -240,7 +253,15 @@ mod tests {
 
     async fn upload(server: &MockServer, key: &str, body: &str) -> Tally {
         Nextcloud::new(test_http(), &account(server))
-            .upload_all(&format!("{}/cal/", server.uri()), vec![(key, body)], 4)
+            .upload_all(
+                &format!("{}/cal/", server.uri()),
+                vec![Upload {
+                    key,
+                    body,
+                    is_new: true,
+                }],
+                4,
+            )
             .await
     }
 

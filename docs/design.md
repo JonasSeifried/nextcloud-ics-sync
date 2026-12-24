@@ -44,7 +44,9 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     One failure never stops the rest; all failures are reported at the end and the exit code is non-zero.
     Retry up to 3 attempts with backoff on connection errors, timeouts, 423, 429 and 5xx (honour Retry-After, capped at 30 s).
     DELETE 404 is "skipped" (stored under another name, or already gone). A PUT rejected because the UID exists under
-    another name is "skipped". Skips are warnings, not failures.
+    another name is "skipped". A PUT
+    for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
+    Skips are warnings, not failures.
 12. **Secrets.** The feed URL is a secret: only scheme and host may appear in logs or errors, including text from
     reqwest and Debug output. Any variable `NAME` can be given as `NAME_FILE` (path to a file, trailing newline
     trimmed); setting both is an error.

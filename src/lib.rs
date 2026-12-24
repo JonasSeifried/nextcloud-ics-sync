@@ -15,7 +15,7 @@ pub mod plan;
 use config::{Account, Config};
 use event_group::{ServerGroup, SourceGroup};
 use http::{Http, display_url};
-use nextcloud::api::Nextcloud;
+use nextcloud::api::{Nextcloud, Upload};
 use plan::Plan;
 
 #[derive(Debug, Default)]
@@ -60,7 +60,7 @@ pub async fn sync_calendar(config: &Config) -> Result<()> {
 
     let server = download_server_groups(&nextcloud, config).await?;
     let plan = plan::plan_sync(&source, &server, feed_id, config.allow_empty_feed)?;
-    execute(&nextcloud, config, &source, &plan).await
+    execute(&nextcloud, config, &source, &server, &plan).await
 }
 
 pub async fn delete_synced_events(config: &Config) -> Result<()> {
@@ -70,7 +70,7 @@ pub async fn delete_synced_events(config: &Config) -> Result<()> {
         deletes: plan::owned_keys(&server, config.feed_id.as_deref()),
         ..Plan::default()
     };
-    execute(&nextcloud, config, &BTreeMap::new(), &plan).await
+    execute(&nextcloud, config, &BTreeMap::new(), &server, &plan).await
 }
 
 pub async fn fetch_calendar_ids(account: &Account) -> Result<Vec<String>> {
@@ -94,6 +94,7 @@ async fn execute(
     nextcloud: &Nextcloud<'_>,
     config: &Config,
     source: &BTreeMap<String, SourceGroup>,
+    server: &BTreeMap<String, ServerGroup>,
     plan: &Plan,
 ) -> Result<()> {
     for key in &plan.foreign {
@@ -103,7 +104,11 @@ async fn execute(
     let events = plan
         .uploads
         .iter()
-        .map(|key| (key.as_str(), source[key].body.as_str()))
+        .map(|key| Upload {
+            key,
+            body: &source[key].body,
+            is_new: !server.contains_key(key),
+        })
         .collect();
     let limit = config.max_concurrent_requests;
 
@@ -209,7 +214,7 @@ mod tests {
             foreign: vec!["e".to_string()],
         };
 
-        let error = execute(&nextcloud, &config, &source, &plan).await;
+        let error = execute(&nextcloud, &config, &source, &BTreeMap::new(), &plan).await;
         let error = error.unwrap_err().to_string();
         let summary = "1 uploaded, 1 deleted, 7 unchanged, 0 skipped, 1 foreign, 2 failed";
         assert!(error.starts_with(summary), "{error}");
