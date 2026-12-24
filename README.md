@@ -11,7 +11,7 @@ This is perfect for syncing read-only calendars from services like university sc
 - **Complete Events**: Recurring events with changed occurrences, time zones, reminders and custom properties arrive as they are in the feed.
 - **Several Feeds per Calendar**: Give each feed its own `FEED_ID`, and they can share a calendar.
 - **No Invitations**: Organizers and attendees are kept, but Nextcloud does not send them any mail.
-- **Safe on Errors**: A broken, truncated or unexpectedly empty feed never deletes events. One failing event does not stop the others.
+- **Safe on Errors**: A broken, truncated or unexpectedly empty feed never deletes events. One failing event does not stop the others. Only if Nextcloud itself becomes unavailable does the sync stop; the next run continues.
 - **Parallel Operations**: Uploads and deletions are performed concurrently (with a limit) for faster synchronization, especially with large calendars.
 - **Authentication Support**: Supports basic authentication for source ICS feeds that require a username and password.
 - **Calendar Discovery**: Includes a utility to list all available calendar IDs for your Nextcloud user, simplifying setup.

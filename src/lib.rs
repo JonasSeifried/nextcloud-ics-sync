@@ -44,7 +44,11 @@ impl fmt::Display for Summary {
 }
 
 pub async fn sync_calendar(config: &Config) -> Result<()> {
-    let nextcloud = Nextcloud::new(Http::without_redirects()?, &config.nextcloud);
+    let nextcloud = Nextcloud::new(
+        Http::without_redirects()?,
+        &config.nextcloud,
+        config.feed_id.as_deref(),
+    );
     let feed_id = config.feed_id.as_deref();
 
     info!("Downloading feed from {}...", display_url(&config.ics_url));
@@ -64,7 +68,11 @@ pub async fn sync_calendar(config: &Config) -> Result<()> {
 }
 
 pub async fn delete_synced_events(config: &Config) -> Result<()> {
-    let nextcloud = Nextcloud::new(Http::without_redirects()?, &config.nextcloud);
+    let nextcloud = Nextcloud::new(
+        Http::without_redirects()?,
+        &config.nextcloud,
+        config.feed_id.as_deref(),
+    );
     let server = download_server_groups(&nextcloud, config).await?;
     let plan = Plan {
         deletes: plan::owned_keys(&server, config.feed_id.as_deref()),
@@ -74,7 +82,7 @@ pub async fn delete_synced_events(config: &Config) -> Result<()> {
 }
 
 pub async fn fetch_calendar_ids(account: &Account) -> Result<Vec<String>> {
-    Nextcloud::new(Http::without_redirects()?, account)
+    Nextcloud::new(Http::without_redirects()?, account, None)
         .calendar_ids()
         .await
 }
@@ -113,8 +121,11 @@ async fn execute(
     let uploads = nextcloud
         .upload_all(&config.calendar_url, events, limit)
         .await;
-    let deletes = if uploads.aborted {
-        Tally::default()
+    let deletes = if uploads.unavailable {
+        Tally {
+            not_attempted: plan.deletes.len(),
+            ..Tally::default()
+        }
     } else {
         info!("Deleting {} events...", plan.deletes.len());
         nextcloud
@@ -132,7 +143,14 @@ async fn execute(
     };
     info!("Finished: {summary}");
     if !summary.failures.is_empty() {
-        bail!("{summary}\n{}", summary.failures.join("\n"));
+        let mut message = format!("{summary}\n{}", summary.failures.join("\n"));
+        if uploads.not_attempted + deletes.not_attempted > 0 {
+            message += &format!(
+                "\nNextcloud is not available: {} uploads and {} deletions were not attempted",
+                uploads.not_attempted, deletes.not_attempted
+            );
+        }
+        bail!(message);
     }
     Ok(())
 }
@@ -211,7 +229,7 @@ mod tests {
                 .await;
         }
         let config = config(&server);
-        let nextcloud = Nextcloud::new(http::test_http(), &config.nextcloud);
+        let nextcloud = Nextcloud::new(http::test_http(), &config.nextcloud, None);
         let feed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\n\
                     BEGIN:VEVENT\nUID:b\nEND:VEVENT\nEND:VCALENDAR";
         let source = event_group::source_groups(&ical::parse(feed).unwrap(), None);
@@ -228,5 +246,37 @@ mod tests {
         assert!(error.starts_with(summary), "{error}");
         assert!(error.contains("Upload of a failed"), "{error}");
         assert!(error.contains("Deletion of c failed"), "{error}");
+        assert!(!error.contains("not attempted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_outage_during_uploads_also_stops_the_deletes() {
+        let server = MockServer::start().await;
+        let config = config(&server);
+        let nextcloud = Nextcloud::new(http::test_http(), &config.nextcloud, None);
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let events: String = (0..5)
+            .map(|n| format!("BEGIN:VEVENT\nUID:{n}\nEND:VEVENT\n"))
+            .collect();
+        let feed = format!("BEGIN:VCALENDAR\n{events}END:VCALENDAR");
+        let source = event_group::source_groups(&ical::parse(&feed).unwrap(), None);
+        let plan = Plan {
+            uploads: source.keys().cloned().collect(),
+            deletes: vec!["c".to_string(), "d".to_string()],
+            ..Plan::default()
+        };
+
+        let error = execute(&nextcloud, &config, &source, &BTreeMap::new(), &plan).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("5 failed"), "{error}");
+        assert!(
+            error.contains("0 uploads and 2 deletions were not attempted"),
+            "{error}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "DELETE"));
     }
 }

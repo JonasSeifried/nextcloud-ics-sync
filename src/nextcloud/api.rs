@@ -1,5 +1,6 @@
 //! CalDAV requests. See docs/design.md, rules 3, 5 and 11.
 
+use std::cell::Cell;
 use std::future::Future;
 
 use anyhow::{Context, Result, bail};
@@ -9,9 +10,10 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 
 use super::models::Multistatus;
 use crate::config::Account;
-use crate::event_group::{is_valid_key, server_groups};
+use crate::event_group::{ServerGroup, is_valid_key, server_groups};
 use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply};
 use crate::ical;
+use crate::plan::{is_ours, may_replace};
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <d:propfind xmlns:d="DAV:">
@@ -24,8 +26,8 @@ const MAX_ERROR_BODY_CHARS: usize = 500;
 const MISSING: &str = "already gone or stored under another name";
 const CHANGED: &str = "changed in Nextcloud in the meantime, the next sync tries again";
 
-/// After this many operations in a row that found the server unavailable, the rest is not attempted.
-/// Otherwise, retrying every event could take hours.
+/// After this many operations in a row that found the server unavailable, a small request checks whether
+/// it really is. If so, the rest is not attempted: retrying every event could take hours.
 const MAX_CONSECUTIVE_OUTAGES: usize = 5;
 
 /// What the server did with one event. Not being able to ask it is an `Err`.
@@ -50,13 +52,14 @@ pub struct Tally {
     pub done: usize,
     pub skipped: usize,
     pub failures: Vec<String>,
-    /// The server became unavailable, so some events were not attempted.
-    pub aborted: bool,
+    /// The server became unavailable, so no further events were attempted.
+    pub unavailable: bool,
+    pub not_attempted: usize,
 }
 
 /// What is stored under the file name of a key.
 enum Stored {
-    /// The event we uploaded, with its ETag if the server gives a usable one.
+    /// The event we may change, with its ETag if the server sends one.
     Ours(Option<String>),
     Missing,
     Other,
@@ -66,23 +69,22 @@ enum Stored {
 pub struct Nextcloud<'a> {
     http: Http,
     account: &'a Account,
+    feed_id: Option<&'a str>,
 }
 
 impl<'a> Nextcloud<'a> {
-    pub fn new(http: Http, account: &'a Account) -> Self {
-        Self { http, account }
+    pub fn new(http: Http, account: &'a Account, feed_id: Option<&'a str>) -> Self {
+        Self {
+            http,
+            account,
+            feed_id,
+        }
     }
 
     pub async fn calendar_ids(&self) -> Result<Vec<String>> {
         let Account { url, username, .. } = self.account;
-        let request = self
-            .request(
-                Method::from_bytes(b"PROPFIND")?,
-                &format!("{url}/remote.php/dav/calendars/{username}/"),
-            )
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml")
-            .body(PROPFIND_BODY);
+        let calendars_url = format!("{url}/remote.php/dav/calendars/{username}/");
+        let request = self.propfind(&calendars_url, "1")?;
         let xml = self
             .http
             .send(request)
@@ -115,14 +117,14 @@ impl<'a> Nextcloud<'a> {
     pub async fn upload_all<'e>(
         &self,
         calendar_url: &str,
-        events: impl Iterator<Item = Upload<'e>>,
+        events: impl ExactSizeIterator<Item = Upload<'e>>,
         max_concurrent: usize,
     ) -> Tally {
         let tasks = events.map(|event| async move {
             let action = format!("Upload of {}", event.key);
             (action, self.upload(calendar_url, event).await)
         });
-        run_all(tasks, max_concurrent).await
+        self.run_all(calendar_url, tasks, max_concurrent).await
     }
 
     pub async fn delete_all(
@@ -135,7 +137,72 @@ impl<'a> Nextcloud<'a> {
             let result = self.delete(calendar_url, key).await;
             (format!("Deletion of {key}"), result)
         });
-        run_all(tasks, max_concurrent).await
+        self.run_all(calendar_url, tasks, max_concurrent).await
+    }
+
+    async fn run_all<F>(
+        &self,
+        calendar_url: &str,
+        tasks: impl ExactSizeIterator<Item = F>,
+        max_concurrent: usize,
+    ) -> Tally
+    where
+        F: Future<Output = (String, Result<Outcome>)>,
+    {
+        let total = tasks.len();
+        let outages = Cell::new(0);
+        let unavailable = Cell::new(false);
+        let (outages, unavailable) = (&outages, &unavailable);
+        // Operations already running are always finished, since the server may have done them.
+        let tasks = tasks
+            .take_while(|_| !unavailable.get())
+            .map(|task| async move {
+                let (action, result) = task.await;
+                outages.set(if result.is_err() {
+                    outages.get() + 1
+                } else {
+                    0
+                });
+                if outages.get() == MAX_CONSECUTIVE_OUTAGES {
+                    // Single events can cause these errors on every sync. They must not block the others.
+                    if self.is_available(calendar_url).await {
+                        outages.set(0);
+                    } else {
+                        unavailable.set(true);
+                    }
+                }
+                (action, result)
+            });
+
+        let mut results = stream::iter(tasks).buffer_unordered(max_concurrent);
+        let mut tally = Tally::default();
+        while let Some((action, result)) = results.next().await {
+            match result {
+                Ok(Outcome::Done) => {
+                    debug!("{action} succeeded");
+                    tally.done += 1;
+                }
+                Ok(Outcome::Skipped(reason)) => {
+                    warn!("{action} skipped: {reason}");
+                    tally.skipped += 1;
+                }
+                Ok(Outcome::Failed(reason)) => {
+                    tally.failures.push(format!("{action} failed: {reason}"));
+                }
+                Err(error) => tally.failures.push(format!("{action} failed: {error:#}")),
+            }
+        }
+        tally.unavailable = unavailable.get();
+        tally.not_attempted = total - tally.done - tally.skipped - tally.failures.len();
+        tally
+    }
+
+    async fn is_available(&self, calendar_url: &str) -> bool {
+        let Ok(request) = self.propfind(calendar_url, "0") else {
+            return false;
+        };
+        let reply = self.http.send(request).await;
+        reply.is_ok_and(|reply| check_available(&reply).is_ok())
     }
 
     async fn upload(&self, calendar_url: &str, event: Upload<'_>) -> Result<Outcome> {
@@ -150,11 +217,13 @@ impl<'a> Nextcloud<'a> {
             // The export does not show file names: an event with another UID may use ours.
             request = request.header("If-None-Match", "*");
         } else {
-            match self.stored(&url, event.key).await? {
+            match self.stored(&url, event.key, may_replace).await? {
                 Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
                 Stored::Ours(None) => {}
                 Stored::Missing | Stored::Other => {
-                    return Ok(Outcome::Skipped("the event is stored under another name"));
+                    return Ok(Outcome::Skipped(
+                        "the event is stored under another name or now belongs to another feed",
+                    ));
                 }
                 Stored::Unreadable(reason) => return Ok(Outcome::Failed(reason)),
             }
@@ -180,12 +249,14 @@ impl<'a> Nextcloud<'a> {
         let mut request = self
             .change_request(Method::DELETE, &url)
             .header("Schedule-Reply", "F");
-        match self.stored(&url, key).await? {
+        match self.stored(&url, key, is_ours).await? {
             Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
             Stored::Ours(None) => {}
             Stored::Missing => return Ok(Outcome::Skipped(MISSING)),
             Stored::Other => {
-                return Ok(Outcome::Skipped("another event is stored under this name"));
+                return Ok(Outcome::Skipped(
+                    "another event is stored under this name, or it now belongs to another feed",
+                ));
             }
             Stored::Unreadable(reason) => return Ok(Outcome::Failed(reason)),
         }
@@ -199,8 +270,13 @@ impl<'a> Nextcloud<'a> {
     }
 
     /// Looks before replacing or deleting: the export does not show file names, so another event could
-    /// use this one.
-    async fn stored(&self, url: &str, key: &str) -> Result<Stored> {
+    /// use this one. Another feed may also have adopted the event since the export.
+    async fn stored(
+        &self,
+        url: &str,
+        key: &str,
+        may_change: fn(&ServerGroup, Option<&str>) -> bool,
+    ) -> Result<Stored> {
         let reply = self.http.send(self.request(Method::GET, url)).await?;
         if reply.status == StatusCode::NOT_FOUND {
             return Ok(Stored::Missing);
@@ -209,14 +285,16 @@ impl<'a> Nextcloud<'a> {
             check_available(&reply)?;
             return Ok(Stored::Unreadable(describe(&reply)));
         }
-        let etag = reply.etag;
         let is_ours = ical::parse_bytes(&reply.body).is_ok_and(|calendars| {
             let groups = server_groups(&calendars);
-            groups.get(key).is_some_and(|group| group.synced)
+            groups
+                .get(key)
+                .is_some_and(|group| may_change(group, self.feed_id))
         });
         Ok(if is_ours {
-            // Weak ETags never match.
-            Stored::Ours(etag.filter(|etag| !etag.starts_with("W/")))
+            // Nextcloud's ETags are strong, but proxies may mark them as weak, which would never match.
+            let etag = reply.etag.as_deref();
+            Stored::Ours(etag.map(|etag| etag.trim_start_matches("W/").to_string()))
         } else {
             Stored::Other
         })
@@ -228,44 +306,19 @@ impl<'a> Nextcloud<'a> {
         self.request(method, url).header("x-nc-scheduling", "false")
     }
 
+    fn propfind(&self, url: &str, depth: &str) -> Result<RequestBuilder> {
+        Ok(self
+            .request(Method::from_bytes(b"PROPFIND")?, url)
+            .header("Depth", depth)
+            .header("Content-Type", "application/xml")
+            .body(PROPFIND_BODY))
+    }
+
     fn request(&self, method: Method, url: &str) -> RequestBuilder {
         self.http
             .request(method, url)
             .basic_auth(&self.account.username, Some(&self.account.password))
     }
-}
-
-async fn run_all<F>(tasks: impl Iterator<Item = F>, max_concurrent: usize) -> Tally
-where
-    F: Future<Output = (String, Result<Outcome>)>,
-{
-    let mut results = stream::iter(tasks).buffer_unordered(max_concurrent);
-    let mut tally = Tally::default();
-    let mut outages = 0;
-    while let Some((action, result)) = results.next().await {
-        outages = if result.is_err() { outages + 1 } else { 0 };
-        match result {
-            Ok(Outcome::Done) => {
-                debug!("{action} succeeded");
-                tally.done += 1;
-            }
-            Ok(Outcome::Skipped(reason)) => {
-                warn!("{action} skipped: {reason}");
-                tally.skipped += 1;
-            }
-            Ok(Outcome::Failed(reason)) => {
-                tally.failures.push(format!("{action} failed: {reason}"));
-            }
-            Err(error) => tally.failures.push(format!("{action} failed: {error:#}")),
-        }
-        if outages == MAX_CONSECUTIVE_OUTAGES {
-            let message = "Nextcloud is not available, the remaining events were not attempted";
-            tally.failures.push(message.to_string());
-            tally.aborted = true;
-            break;
-        }
-    }
-    tally
 }
 
 /// Keys are already percent-encoded. Anything else could address another resource: `#` as key would
@@ -366,7 +419,7 @@ mod tests {
 
     async fn write(server: &MockServer, key: &str, body: &str, is_new: bool) -> Tally {
         let body = body.to_string();
-        Nextcloud::new(test_http(), &account(server))
+        Nextcloud::new(test_http(), &account(server), None)
             .upload_all(
                 &format!("{}/cal/", server.uri()),
                 std::iter::once(Upload { key, body, is_new }),
@@ -381,7 +434,7 @@ mod tests {
 
     async fn delete(server: &MockServer, keys: &[&str], max_concurrent: usize) -> Tally {
         let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
-        Nextcloud::new(test_http(), &account(server))
+        Nextcloud::new(test_http(), &account(server), None)
             .delete_all(&format!("{}/cal/", server.uri()), &keys, max_concurrent)
             .await
     }
@@ -530,23 +583,133 @@ mod tests {
     async fn gives_up_when_the_server_is_unavailable() {
         let keys: Vec<String> = (0..50).map(|n| n.to_string()).collect();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        for (status, aborted) in [(503, true), (500, false), (403, false)] {
+        for (status, unavailable) in [(503, true), (500, false), (403, false)] {
             let server = answering(ResponseTemplate::new(status)).await;
             let tally = delete(&server, &keys, 1).await;
-            assert_eq!(tally.aborted, aborted, "{status}");
-            let expected = if aborted {
-                MAX_CONSECUTIVE_OUTAGES + 1
+            assert_eq!(tally.unavailable, unavailable, "{status}");
+            let failed = if unavailable {
+                MAX_CONSECUTIVE_OUTAGES
             } else {
                 50
             };
-            assert_eq!(tally.failures.len(), expected, "{status}");
+            assert_eq!(tally.failures.len(), failed, "{status}");
+            assert_eq!(tally.not_attempted, 50 - failed, "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn events_that_always_fail_do_not_block_the_others() {
+        let server = MockServer::start().await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/cal/"))
+            .respond_with(ResponseTemplate::new(207))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/cal/good.ics"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+        let keys = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "good"];
+        let tally = delete(&server, &keys, 1).await;
+        assert!(!tally.unavailable);
+        assert_eq!((tally.failures.len(), tally.skipped), (10, 1));
+        assert_eq!(tally.not_attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn finishes_running_requests_before_giving_up() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cal/slow.ics"))
+            .respond_with(stored_event("slow"))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/cal/slow.ics"))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_millis(700)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let mut keys = vec!["slow"];
+        keys.extend(["x"; 100]);
+        let tally = delete(&server, &keys, 2).await;
+        assert!(tally.unavailable);
+        assert_eq!(tally.done, 1);
+        assert!(tally.not_attempted > 0);
+        assert_eq!(tally.failures.len() + tally.not_attempted, 100);
+    }
+
+    #[tokio::test]
+    async fn checks_the_feed_again_before_changing_an_event() {
+        // (feed of the stored event, our feed, may replace, may delete)
+        for (stored, ours, replace, remove) in [
+            (Some("home"), None, 0, 0),
+            (Some("home"), Some("work"), 0, 0),
+            (Some("work"), Some("work"), 1, 1),
+            (None, Some("work"), 1, 0),
+            (None, None, 1, 1),
+        ] {
+            let tag = stored.map_or(String::new(), |id| format!("X-NC-ICS-SYNC-FEED:{id}\n"));
+            let event = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nX-SYNCED:TRUE\n{tag}END:VEVENT\nEND:VCALENDAR"
+            );
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(event))
+                .mount(&server)
+                .await;
+            for (verb, expected) in [("PUT", replace), ("DELETE", remove)] {
+                Mock::given(method(verb))
+                    .respond_with(ResponseTemplate::new(204))
+                    .expect(expected)
+                    .mount(&server)
+                    .await;
+            }
+            let account = account(&server);
+            let nextcloud = Nextcloud::new(test_http(), &account, ours);
+            let url = format!("{}/cal/", server.uri());
+            let upload = Upload {
+                key: "a",
+                body: "body".to_string(),
+                is_new: false,
+            };
+            let uploads = nextcloud.upload_all(&url, std::iter::once(upload), 1);
+            assert_eq!(uploads.await.done as u64, replace, "{stored:?} {ours:?}");
+            let deletes = nextcloud.delete_all(&url, &["a".to_string()], 1).await;
+            assert_eq!(deletes.done as u64, remove, "{stored:?} {ours:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn weak_etags_still_protect_the_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(stored_event("a").insert_header("ETag", "W/\"tag\""))
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::header("If-Match", "\"tag\""))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert_eq!(write(&server, "a", "body", false).await.done, 1);
+        assert_eq!(delete(&server, &["a"], 1).await.done, 1);
     }
 
     #[tokio::test]
     async fn export_url() {
         let server = answering(ResponseTemplate::new(200).set_body_string("text")).await;
-        let body = Nextcloud::new(test_http(), &account(&server))
+        let body = Nextcloud::new(test_http(), &account(&server), None)
             .export(&format!("{}/cal/", server.uri()))
             .await;
         assert_eq!(body.unwrap(), b"text");
@@ -572,7 +735,7 @@ mod tests {
             response("old/", "<x1:deleted-calendar/>"),
         );
         let server = answering(ResponseTemplate::new(207).set_body_string(xml)).await;
-        let ids = Nextcloud::new(test_http(), &account(&server))
+        let ids = Nextcloud::new(test_http(), &account(&server), None)
             .calendar_ids()
             .await;
         assert_eq!(ids.unwrap(), ["work"]);
@@ -581,7 +744,7 @@ mod tests {
     #[tokio::test]
     async fn calendar_list_reports_unauthorized() {
         let server = answering(ResponseTemplate::new(401).set_body_string("<d:error/>")).await;
-        let ids = Nextcloud::new(test_http(), &account(&server))
+        let ids = Nextcloud::new(test_http(), &account(&server), None)
             .calendar_ids()
             .await;
         let error = format!("{:?}", ids.unwrap_err());

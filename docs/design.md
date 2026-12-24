@@ -43,12 +43,15 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     unless `ALLOW_EMPTY_FEED=true`.
 11. **Execution.** At most `MAX_CONCURRENT_REQUESTS` (default 4, minimum 1) requests in flight. Uploads, then deletes.
     One failure never stops the rest; all failures are reported at the end and the exit code is non-zero.
-    After 5 events in a row for which Nextcloud was unavailable (no connection, timeout, 429, 502, 503, 504), stop
-    and report that the rest was not attempted. A 500 does not count, since single broken events cause it too.
+    After 5 events in a row for which Nextcloud was unavailable (no connection, timeout, 429, 502, 503, 504), ask
+    for the calendar's properties. If that works, the events are the problem: continue. Otherwise finish the running
+    requests, start no more uploads or deletes, and report how many were not attempted. A 500 does not count.
     Timeouts: 10 s to connect, 5 min for the feed and the export, 60 s for others. Responses over 256 MiB are errors.
     Retry up to 3 attempts with backoff on connection errors, timeouts, 423, 429 and 5xx (honour Retry-After, capped at 30 s).
     The export does not show file names, so before replacing or deleting `{key}.ics` the tool fetches it, checks that
-    it is a synced event with this UID, and sends its ETag as `If-Match`. If it is missing, is another event, or
+    it has this UID and that rule 9 still allows the change (another feed may have adopted it), and sends its ETag as
+    `If-Match`, without a weak marker added by a proxy. Without an ETag, which Nextcloud always sends, only the check
+    protects the event. If it is missing, is another event, or
     changed in between, the event is "skipped". So is a PUT rejected because the UID exists under another name. A PUT
     for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
     Skips are warnings, not failures.

@@ -29,18 +29,11 @@ pub fn plan_sync(
     for (key, group) in source {
         match server.get(key) {
             None => plan.uploads.push(key.clone()),
-            Some(existing) if is_ours(existing, feed_id) => {
-                if is_unchanged(group, existing) {
-                    plan.unchanged += 1;
-                } else {
-                    plan.uploads.push(key.clone());
-                }
+            Some(existing) if !may_replace(existing, feed_id) => plan.foreign.push(key.clone()),
+            Some(existing) if is_ours(existing, feed_id) && is_unchanged(group, existing) => {
+                plan.unchanged += 1;
             }
-            // Uploaded before FEED_ID was set: adopt it.
-            Some(existing) if existing.synced && existing.feed_id.is_none() => {
-                plan.uploads.push(key.clone())
-            }
-            Some(_) => plan.foreign.push(key.clone()),
+            Some(_) => plan.uploads.push(key.clone()),
         }
     }
 
@@ -65,8 +58,14 @@ pub fn owned_keys(server: &BTreeMap<String, ServerGroup>, feed_id: Option<&str>)
         .collect()
 }
 
-fn is_ours(group: &ServerGroup, feed_id: Option<&str>) -> bool {
+/// Only these may be deleted.
+pub fn is_ours(group: &ServerGroup, feed_id: Option<&str>) -> bool {
     group.synced && group.feed_id.as_deref() == feed_id
+}
+
+/// Ours, or uploaded before FEED_ID was set: uploading it again adopts it.
+pub fn may_replace(group: &ServerGroup, feed_id: Option<&str>) -> bool {
+    is_ours(group, feed_id) || (group.synced && group.feed_id.is_none())
 }
 
 fn is_unchanged(source: &SourceGroup, server: &ServerGroup) -> bool {
