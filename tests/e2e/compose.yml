@@ -1,0 +1,33 @@
+# Disposable Nextcloud for run.sh. Test-only credentials, reachable from this machine only.
+services:
+  nextcloud:
+    image: ${E2E_NEXTCLOUD_IMAGE:-nextcloud:33.0.12-apache}
+    ports:
+      - "127.0.0.1::80"
+    environment:
+      SQLITE_DATABASE: nextcloud
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: e2e-Admin-pw-1
+      NEXTCLOUD_TRUSTED_DOMAINS: 127.0.0.1
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MAIL_FROM_ADDRESS: nextcloud
+      MAIL_DOMAIN: example.test
+    depends_on:
+      - mailpit
+
+  # Catches every mail Nextcloud sends, delivers none.
+  mailpit:
+    image: axllent/mailpit:v1.27.11
+    environment:
+      MP_DISABLE_VERSION_CHECK: "true"
+    ports:
+      - "127.0.0.1::8025"
+
+  # Serves the feed. run.sh writes it into the container, so no bind mount is needed.
+  feed:
+    image: busybox:1.37.0
+    command: sh -c "mkdir -p /www && exec httpd -f -p 80 -h /www"
+    init: true
+    ports:
+      - "127.0.0.1::80"
