@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use reqwest::{Method, Url};
 
-use crate::http::{Http, Reply, display_url};
+use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply, display_url};
 
 pub async fn download(
     http: &Http,
@@ -17,7 +17,9 @@ pub async fn download(
         let _ = request_url.set_username("");
         let _ = request_url.set_password(None);
     }
-    let mut request = http.request(Method::GET, request_url);
+    let mut request = http
+        .request(Method::GET, request_url)
+        .timeout(DOWNLOAD_TIMEOUT);
     if let Some(username) = username {
         request = request.basic_auth(username, password);
     }

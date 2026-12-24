@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -96,6 +97,14 @@ impl Respond for FakeNextcloud {
         let Some(key) = name.strip_suffix(".ics").filter(|k| !k.contains('/')) else {
             return ResponseTemplate::new(404);
         };
+        if method == "GET" {
+            return match state.store.get(key) {
+                Some(body) => ResponseTemplate::new(200)
+                    .insert_header("etag", etag(body))
+                    .set_body_raw(body.clone(), "text/calendar"),
+                None => ResponseTemplate::new(404).set_body_raw(NOT_FOUND, "application/xml"),
+            };
+        }
         state.writes.push(Write {
             method: method.to_string(),
             key: key.to_string(),
@@ -113,7 +122,13 @@ impl Respond for FakeNextcloud {
             }
             return response;
         }
+        let if_match = header("if-match");
+        let is_outdated = !if_match.is_empty()
+            && state.store.get(key).map(|body| etag(body)) != Some(if_match.to_string());
         let response = match method {
+            _ if is_outdated => {
+                ResponseTemplate::new(412).set_body_raw(PRECONDITION_FAILED, "application/xml")
+            }
             "PUT" if header("if-none-match") == "*" && state.store.contains_key(key) => {
                 ResponseTemplate::new(412).set_body_raw(PRECONDITION_FAILED, "application/xml")
             }
@@ -146,6 +161,12 @@ impl State {
         let created = self.store.insert(key.to_string(), body).is_none();
         ResponseTemplate::new(if created { 201 } else { 204 })
     }
+}
+
+fn etag(body: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    format!("\"{:x}\"", hasher.finish())
 }
 
 /// Like Nextcloud: one VCALENDAR with the components of all objects, each timezone once.
@@ -962,12 +983,30 @@ async fn a_broken_feed_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_of_a_missing_resource_is_skipped() {
     let sim = Sim::new(&calendar(&event("one", ""))).await;
-    // Stored under another name, so DELETE stale.ics answers 404.
+    // Stored under another name, so stale.ics does not exist.
     sim.store("elsewhere", &event("stale", "X-SYNCED:TRUE"));
 
     sim.sync().await.ok().mentions("WARN").mentions("stale");
 
-    assert_eq!(sim.take_writes(), ["DELETE stale", "PUT one"]);
+    assert_eq!(sim.take_writes(), ["PUT one"]);
+}
+
+/// Two events of the user are at risk: one stored under the name of our event, and one whose name is
+/// what the server decodes a crafted UID to.
+#[tokio::test(flavor = "multi_thread")]
+async fn never_changes_a_user_event_stored_under_the_name_of_a_synced_one() {
+    let sim = Sim::new(&calendar(&event("changed", "SUMMARY:new"))).await;
+    for uid in ["stale", "changed", "%64entist"] {
+        sim.store(&format!("random-{uid}"), &event(uid, "X-SYNCED:TRUE"));
+    }
+    for name in ["stale", "changed", "dentist", "%64entist"] {
+        sim.store(name, &event(&format!("own-{name}"), "SUMMARY:mine"));
+    }
+
+    sim.sync().await.ok();
+    sim.run(&["delete-synced-events"], &[]).await.ok();
+
+    assert_eq!(sim.take_writes(), NO_WRITES);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -978,7 +1017,7 @@ async fn upload_with_a_uid_conflict_is_skipped() {
 
     sim.sync().await.ok().mentions("WARN").mentions("moved");
 
-    assert_eq!(sim.take_writes(), ["DELETE stale", "PUT moved", "PUT one"]);
+    assert_eq!(sim.take_writes(), ["DELETE stale", "PUT one"]);
     assert_eq!(sim.keys(), ["elsewhere", "one"]);
 }
 

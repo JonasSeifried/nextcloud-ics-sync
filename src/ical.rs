@@ -39,7 +39,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Vec<Component>> {
         }
 
         let property = Property::parse(&line);
-        if property.is("BEGIN") {
+        if property.name.eq_ignore_ascii_case("BEGIN") {
             let name = property.value.trim().to_ascii_uppercase();
             ensure!(
                 !name.is_empty(),
@@ -58,7 +58,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Vec<Component>> {
                 lines: Vec::new(),
                 children: Vec::new(),
             });
-        } else if property.is("END") {
+        } else if property.name.eq_ignore_ascii_case("END") {
             let name = property.value.trim().to_ascii_uppercase();
             let Some(component) = open.pop() else {
                 bail!("END without BEGIN at line {number}");
@@ -157,8 +157,10 @@ impl<'a> Property<'a> {
         }
     }
 
+    /// Compares the name without a group prefix, as in `ITEM1.ATTENDEE`: Nextcloud ignores it too.
     pub fn is(&self, name: &str) -> bool {
-        self.name.eq_ignore_ascii_case(name)
+        let own = self.name.rsplit('.').next().unwrap_or_default();
+        own.eq_ignore_ascii_case(name)
     }
 
     /// Unquoted value of a parameter.

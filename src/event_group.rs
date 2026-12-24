@@ -1,6 +1,7 @@
 //! Groups events by UID and prepares them for upload. See docs/design.md, rules 2 to 8.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use log::warn;
 use sha2::{Digest, Sha256};
@@ -18,14 +19,26 @@ const HASH_FORMAT: &str = "nextcloud-ics-sync/1";
 const PRODID: &str = "-//nextcloud-ics-sync//EN";
 
 /// A group from the feed, ready to upload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceGroup {
-    /// Complete VCALENDAR text to PUT.
-    pub body: String,
+    pub(crate) events: Vec<Component>,
+    pub(crate) timezones: Vec<Arc<Timezone>>,
     pub hash: String,
     /// Sorted LAST-MODIFIED values of the events that have one.
     pub last_modified: Vec<String>,
 }
+
+/// Shared by all groups that use it: definitions can be large.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Timezone {
+    component: Component,
+    digest: Digest32,
+}
+
+type Digest32 = [u8; 32];
+
+/// The first definition of each TZID in a calendar.
+type Timezones = BTreeMap<String, Arc<Timezone>>;
 
 /// What we need to know about a group already on the server.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,7 +56,8 @@ type RecurrenceId = (String, Option<String>);
 #[derive(Clone, Copy)]
 struct FeedEvent<'a> {
     event: &'a Component,
-    calendar: &'a Component,
+    /// Definitions in the event's own calendar.
+    timezones: &'a Timezones,
 }
 
 /// Events of one UID. The master has no RECURRENCE-ID, so it sorts first.
@@ -56,14 +70,22 @@ pub fn source_groups(
 ) -> BTreeMap<String, SourceGroup> {
     let mut by_uid: BTreeMap<String, FeedGroup> = BTreeMap::new();
     let mut without_uid = 0;
-    for calendar in calendars {
+    let timezones: Vec<_> = calendars.iter().map(timezones_of).collect();
+    let mut all_timezones = Timezones::new();
+    for (tzid, timezone) in timezones.iter().flatten() {
+        all_timezones
+            .entry(tzid.clone())
+            .or_insert_with(|| timezone.clone());
+    }
+
+    for (calendar, timezones) in calendars.iter().zip(&timezones) {
         for event in events(calendar) {
             match event.value("UID").filter(|uid| !uid.is_empty()) {
                 Some(uid) => {
                     by_uid
                         .entry(unescape_uid(uid))
                         .or_default()
-                        .insert(recurrence_id(event), FeedEvent { event, calendar });
+                        .insert(recurrence_id(event), FeedEvent { event, timezones });
                 }
                 None => without_uid += 1,
             }
@@ -76,7 +98,7 @@ pub fn source_groups(
     let mut groups = BTreeMap::new();
     for (uid, group) in by_uid {
         let key = key_from_uid(&uid);
-        let group = source_group(&group, &key, feed_id, calendars);
+        let group = source_group(&group, &key, feed_id, &all_timezones);
         if groups.insert(key.clone(), group).is_some() {
             warn!("Several UIDs in the feed map to the key {key}, only one of them is synced");
         }
@@ -105,30 +127,36 @@ fn source_group(
     group: &FeedGroup,
     key: &str,
     feed_id: Option<&str>,
-    calendars: &[Component],
+    all_timezones: &Timezones,
 ) -> SourceGroup {
-    let mut children = timezones(group, calendars);
-    let first_event = children.len();
-    children.extend(
-        group
-            .values()
-            .map(|source| outgoing_event(source.event, key, feed_id)),
-    );
+    let timezones = referenced_timezones(group, all_timezones);
+    let mut events: Vec<_> = group
+        .values()
+        .map(|source| outgoing_event(source.event, key, feed_id))
+        .collect();
 
-    let hash = hash(&children);
-    for event in &mut children[first_event..] {
+    let digests = timezones.iter().map(|timezone| timezone.digest);
+    let hash = hash(digests.chain(events.iter().map(component_digest)).collect());
+    for event in &mut events {
         event.lines.push(format!("{HASH_PROPERTY}:{hash}"));
     }
-
-    let calendar = Component {
-        name: "VCALENDAR".to_string(),
-        lines: vec!["VERSION:2.0".to_string(), format!("PRODID:{PRODID}")],
-        children,
-    };
     SourceGroup {
-        body: calendar.serialize(),
+        events,
+        timezones,
         hash,
         last_modified: last_modified(group.values().map(|source| source.event)),
+    }
+}
+
+impl SourceGroup {
+    /// Complete VCALENDAR text to PUT.
+    pub fn body(&self) -> String {
+        let timezones = self.timezones.iter().map(|timezone| &timezone.component);
+        let children: String = timezones
+            .chain(&self.events)
+            .map(Component::serialize)
+            .collect();
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:{PRODID}\r\n{children}END:VCALENDAR\r\n")
     }
 }
 
@@ -239,8 +267,8 @@ fn without_invitations(component: &Component) -> Component {
 
 /// The timezones a group references, sorted by TZID. The same TZID can mean different things in
 /// different calendars, so the definition next to the event is preferred.
-fn timezones(group: &FeedGroup, calendars: &[Component]) -> Vec<Component> {
-    let mut zones = BTreeMap::new();
+fn referenced_timezones(group: &FeedGroup, all_timezones: &Timezones) -> Vec<Arc<Timezone>> {
+    let mut zones = Timezones::new();
     for source in group.values() {
         let mut tzids = BTreeSet::new();
         collect_tzids(source.event, &mut tzids);
@@ -248,9 +276,8 @@ fn timezones(group: &FeedGroup, calendars: &[Component]) -> Vec<Component> {
             if zones.contains_key(&tzid) {
                 continue;
             }
-            let zone = std::iter::once(source.calendar)
-                .chain(calendars)
-                .find_map(|calendar| find_timezone(calendar, &tzid));
+            let zone = source.timezones.get(&tzid);
+            let zone = zone.or_else(|| all_timezones.get(&tzid));
             if let Some(zone) = zone {
                 zones.insert(tzid, zone.clone());
             }
@@ -270,19 +297,26 @@ fn collect_tzids(component: &Component, tzids: &mut BTreeSet<String>) {
     }
 }
 
-fn find_timezone<'a>(calendar: &'a Component, tzid: &str) -> Option<&'a Component> {
-    calendar.children.iter().find(|child| {
-        child.name == "VTIMEZONE"
-            && child
-                .value("TZID")
-                .is_some_and(|value| unescape_text(value.trim().trim_matches('"')) == tzid)
-    })
+fn timezones_of(calendar: &Component) -> Timezones {
+    let mut timezones = Timezones::new();
+    for component in calendar.children.iter().filter(|c| c.name == "VTIMEZONE") {
+        if let Some(tzid) = component.value("TZID") {
+            let tzid = unescape_text(tzid.trim().trim_matches('"'));
+            timezones.entry(tzid).or_insert_with(|| {
+                Arc::new(Timezone {
+                    component: component.clone(),
+                    digest: component_digest(component),
+                })
+            });
+        }
+    }
+    timezones
 }
 
-fn hash(components: &[Component]) -> String {
+fn hash(digests: Vec<Digest32>) -> String {
     let mut hasher = Sha256::new();
     hash_text(&mut hasher, HASH_FORMAT);
-    hash_components(&mut hasher, components);
+    hash_digests(&mut hasher, digests);
     hasher
         .finalize()
         .iter()
@@ -291,8 +325,7 @@ fn hash(components: &[Component]) -> String {
 }
 
 /// Lists and texts are prefixed with their length, so that different content cannot look the same.
-fn hash_components(hasher: &mut Sha256, components: &[Component]) {
-    let mut digests: Vec<_> = components.iter().map(component_digest).collect();
+fn hash_digests(hasher: &mut Sha256, mut digests: Vec<Digest32>) {
     digests.sort();
     hash_length(hasher, digests.len());
     for digest in digests {
@@ -300,7 +333,7 @@ fn hash_components(hasher: &mut Sha256, components: &[Component]) {
     }
 }
 
-fn component_digest(component: &Component) -> [u8; 32] {
+fn component_digest(component: &Component) -> Digest32 {
     let mut lines: Vec<_> = component
         .lines
         .iter()
@@ -314,7 +347,8 @@ fn component_digest(component: &Component) -> [u8; 32] {
     for line in lines {
         hash_text(&mut hasher, line);
     }
-    hash_components(&mut hasher, &component.children);
+    let children = component.children.iter().map(component_digest);
+    hash_digests(&mut hasher, children.collect());
     hasher.finalize().into()
 }
 
@@ -332,12 +366,9 @@ fn key_from_uid(uid: &str) -> String {
 }
 
 /// Whether we could have written this key. Keys end up in URLs, so anything else is never touched.
-fn is_valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && !key.to_ascii_uppercase().contains("%2F")
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b))
+/// Accepting `%64entist` would be dangerous, since the server treats it like `dentist`.
+pub fn is_valid_key(key: &str) -> bool {
+    !key.is_empty() && urlencoding::decode(key).is_ok_and(|uid| key_from_uid(&uid) == key)
 }
 
 /// Unescapes exactly like versions <= 1.0.1 did, quirks included: the keys must not change.
@@ -406,7 +437,7 @@ mod tests {
     }
 
     fn body(group: &SourceGroup) -> Component {
-        parse(&group.body).unwrap().remove(0)
+        parse(&group.body()).unwrap().remove(0)
     }
 
     fn body_events(group: &SourceGroup) -> Vec<Component> {
@@ -465,7 +496,7 @@ mod tests {
         let hash_line = format!("X-NC-ICS-SYNC-HASH:{}", group.hash);
         let (hash_start, hash_end) = hash_line.split_at(75);
         assert_eq!(
-            group.body,
+            group.body(),
             [
                 "BEGIN:VCALENDAR",
                 "VERSION:2.0",
@@ -647,6 +678,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grouped_attendees_are_not_invited_either() {
+        let group = group(&event("UID:1\nITEM1.ATTENDEE;CN=A:mailto:a@example.com"));
+        assert!(
+            group
+                .body()
+                .contains("ITEM1.ATTENDEE;SCHEDULE-AGENT=CLIENT;CN=A:mailto:")
+        );
+    }
+
     const MASTER: &str = "UID:1\nDTSTAMP:20240101T000000Z\nDTSTART;TZID=A:1\nCOMMENT:a\nCOMMENT:b\n\
                           BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT5M\nEND:VALARM";
     const OVERRIDE: &str = "UID:1\nRECURRENCE-ID:20240102\nSUMMARY:moved";
@@ -718,7 +759,7 @@ mod tests {
         let calendars = parse(&calendar(&content)).unwrap();
         for feed_id in [None, Some("work"), Some("a\\nb, c; d: \"e\" ü")] {
             let source = source_groups(&calendars, feed_id);
-            let export: String = source.values().map(|group| group.body.as_str()).collect();
+            let export: String = source.values().map(SourceGroup::body).collect();
             let server = server_groups(&parse(&export).unwrap());
             assert!(server.keys().eq(source.keys()));
             for (key, group) in source {
@@ -773,5 +814,8 @@ mod tests {
         assert!(!synced("../other/event", ""));
         assert!(!synced("..%2fother", ""));
         assert!(!synced("a?b", ""));
+        assert!(!synced("%64entist", ""));
+        assert!(!synced("a%2cb", ""));
+        assert!(!synced("a%zz", ""));
     }
 }

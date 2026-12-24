@@ -81,9 +81,9 @@ mod tests {
         keys.iter()
             .map(|key| {
                 let group = SourceGroup {
-                    body: String::new(),
                     hash: "hash".to_string(),
                     last_modified: vec!["1".to_string()],
+                    ..SourceGroup::default()
                 };
                 (key.to_string(), group)
             })

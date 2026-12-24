@@ -22,7 +22,7 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
 4. **Timezones.** Each upload includes exactly the VTIMEZONEs its events (nested alarms included) reference by TZID
    and that the feed defines, one per TZID.
 5. **No invitations.** Every ORGANIZER and ATTENDEE gets `SCHEDULE-AGENT=CLIENT` (replacing an existing value) so
-   that Nextcloud does not send invitation mail. Parameters may contain quoted `:` and `;`. Every PUT and DELETE also
+   that Nextcloud does not send invitation mail. Parameters may contain quoted `:` and `;`, names a group prefix (`ITEM1.ATTENDEE`). Every PUT and DELETE also
    sends `x-nc-scheduling: false`: events stored by 1.0.x lack the parameter, and replacing or deleting them would
    otherwise mail cancellations to all attendees.
 6. **Tags on every uploaded VEVENT.** `X-SYNCED:TRUE`; `X-NC-ICS-SYNC-FEED:<FEED_ID>` when FEED_ID is set;
@@ -32,7 +32,8 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
 8. **Unchanged** means: the server group's hash equals ours, and the LAST-MODIFIED values of both groups are equal.
    The second check restores events that were edited in Nextcloud.
 9. **Ownership.** A server group is synced if a VEVENT has `X-SYNCED`, any key tag equals
-   the UID (a copy made in Nextcloud has a new UID), and the UID is a key we could have written. It is *ours* if it is synced and its feed tag
+   the UID (a copy made in Nextcloud has a new UID), and the UID is exactly
+   a key we could have written: `%64entist` is not, but the server would decode it to the name `dentist.ics`. It is *ours* if it is synced and its feed tag
    equals our FEED_ID (both absent counts as equal).
    - Delete: only ours, when the key is absent from the feed.
    - Upload when the server has the key: ours -> compare; synced without feed tag while we have a FEED_ID -> adopt
@@ -42,9 +43,13 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     unless `ALLOW_EMPTY_FEED=true`.
 11. **Execution.** At most `MAX_CONCURRENT_REQUESTS` (default 4, minimum 1) requests in flight. Uploads, then deletes.
     One failure never stops the rest; all failures are reported at the end and the exit code is non-zero.
+    After 5 events in a row for which Nextcloud was unavailable (no connection, timeout, 429, 502, 503, 504), stop
+    and report that the rest was not attempted. A 500 does not count, since single broken events cause it too.
+    Timeouts: 10 s to connect, 5 min for the feed and the export, 60 s for others. Responses over 256 MiB are errors.
     Retry up to 3 attempts with backoff on connection errors, timeouts, 423, 429 and 5xx (honour Retry-After, capped at 30 s).
-    DELETE 404 is "skipped" (stored under another name, or already gone). A PUT rejected because the UID exists under
-    another name is "skipped". A PUT
+    The export does not show file names, so before replacing or deleting `{key}.ics` the tool fetches it, checks that
+    it is a synced event with this UID, and sends its ETag as `If-Match`. If it is missing, is another event, or
+    changed in between, the event is "skipped". So is a PUT rejected because the UID exists under another name. A PUT
     for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
     Skips are warnings, not failures.
 12. **Secrets.** The feed URL is a secret: only scheme and host may appear in logs or errors, including text from

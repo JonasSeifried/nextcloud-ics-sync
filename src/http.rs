@@ -5,11 +5,15 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::debug;
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{ETAG, HeaderName, RETRY_AFTER};
 use reqwest::{Client, IntoUrl, Method, RequestBuilder, Response, StatusCode, Url, redirect};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Large calendars take the server a while.
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Protects against endless responses.
+const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 3;
@@ -17,6 +21,7 @@ const MAX_ATTEMPTS: u32 = 3;
 pub struct Http {
     client: Client,
     retry_delay: Duration,
+    max_body_bytes: usize,
 }
 
 /// A response whose body has been read completely.
@@ -24,6 +29,7 @@ pub struct Http {
 pub struct Reply {
     pub status: StatusCode,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
     retry_after: Option<Duration>,
 }
 
@@ -49,6 +55,7 @@ impl Http {
         Ok(Self {
             client,
             retry_delay,
+            max_body_bytes: MAX_BODY_BYTES,
         })
     }
 
@@ -69,15 +76,15 @@ impl Http {
             let request = request
                 .try_clone()
                 .context("Request body cannot be repeated")?;
-            let result = send_once(request).await;
+            let result = send_once(request, self.max_body_bytes).await;
 
             let retry_after = match &result {
-                Ok(reply) if is_temporary(reply.status) => reply.retry_after,
+                Ok(Some(reply)) if is_temporary(reply.status) => reply.retry_after,
                 Err(error) if !error.is_builder() && !error.is_redirect() => None,
-                _ => return result.map_err(redact),
+                _ => return finish(result),
             };
             if attempt == MAX_ATTEMPTS {
-                return result.map_err(redact);
+                return finish(result);
             }
             let delay = retry_after
                 .unwrap_or_default()
@@ -109,13 +116,30 @@ pub fn display_url(url: &Url) -> String {
     format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default())
 }
 
-async fn send_once(request: RequestBuilder) -> reqwest::Result<Reply> {
-    let response = request.send().await?;
-    Ok(Reply {
+/// None if the body is larger than allowed.
+async fn send_once(request: RequestBuilder, max_body: usize) -> reqwest::Result<Option<Reply>> {
+    let mut response = request.send().await?;
+    let mut reply = Reply {
         status: response.status(),
         retry_after: retry_after(&response),
-        body: response.bytes().await?.to_vec(),
-    })
+        etag: header(&response, ETAG).map(str::to_string),
+        body: Vec::new(),
+    };
+    while let Some(chunk) = response.chunk().await? {
+        if reply.body.len() + chunk.len() > max_body {
+            return Ok(None);
+        }
+        reply.body.extend_from_slice(&chunk);
+    }
+    Ok(Some(reply))
+}
+
+fn finish(result: reqwest::Result<Option<Reply>>) -> Result<Reply> {
+    result.map_err(redact)?.context("The response is too large")
+}
+
+fn header(response: &Response, name: HeaderName) -> Option<&str> {
+    response.headers().get(name)?.to_str().ok()
 }
 
 fn is_temporary(status: StatusCode) -> bool {
@@ -124,7 +148,7 @@ fn is_temporary(status: StatusCode) -> bool {
 
 /// The header holds either seconds or a date.
 fn retry_after(response: &Response) -> Option<Duration> {
-    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let value = header(response, RETRY_AFTER)?.trim();
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
     }
@@ -211,6 +235,22 @@ mod tests {
             .await;
         let reply = get(&test_http(), &server.uri()).await.unwrap();
         assert_eq!(reply.into_body().unwrap(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_an_error_without_retry() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("12345"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let mut http = test_http();
+        http.max_body_bytes = 5;
+        assert!(get(&http, &server.uri()).await.is_ok());
+        http.max_body_bytes = 4;
+        let error = get(&http, &server.uri()).await.unwrap_err();
+        assert!(error.to_string().contains("too large"));
     }
 
     #[tokio::test]

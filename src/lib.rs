@@ -15,7 +15,7 @@ pub mod plan;
 use config::{Account, Config};
 use event_group::{ServerGroup, SourceGroup};
 use http::{Http, display_url};
-use nextcloud::api::{Nextcloud, Upload};
+use nextcloud::api::{Nextcloud, Tally, Upload};
 use plan::Plan;
 
 #[derive(Debug, Default)]
@@ -101,25 +101,26 @@ async fn execute(
         warn!("Leaving {key} alone: the event in Nextcloud belongs to the user or another feed");
     }
 
-    let events = plan
-        .uploads
-        .iter()
-        .map(|key| Upload {
-            key,
-            body: &source[key].body,
-            is_new: !server.contains_key(key),
-        })
-        .collect();
+    // Lazy, so that only the bodies being uploaded are in memory.
+    let events = plan.uploads.iter().map(|key| Upload {
+        key,
+        body: source[key].body(),
+        is_new: !server.contains_key(key),
+    });
     let limit = config.max_concurrent_requests;
 
     info!("Uploading {} events...", plan.uploads.len());
     let uploads = nextcloud
         .upload_all(&config.calendar_url, events, limit)
         .await;
-    info!("Deleting {} events...", plan.deletes.len());
-    let deletes = nextcloud
-        .delete_all(&config.calendar_url, &plan.deletes, limit)
-        .await;
+    let deletes = if uploads.aborted {
+        Tally::default()
+    } else {
+        info!("Deleting {} events...", plan.deletes.len());
+        nextcloud
+            .delete_all(&config.calendar_url, &plan.deletes, limit)
+            .await
+    };
 
     let summary = Summary {
         uploaded: uploads.done,
@@ -192,6 +193,16 @@ mod tests {
             ("DELETE", "d", 204),
         ] {
             let resource = format!("/remote.php/dav/calendars/alice/work/{name}.ics");
+            if verb == "DELETE" {
+                let event = format!(
+                    "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{name}\nX-SYNCED:TRUE\nEND:VEVENT\nEND:VCALENDAR"
+                );
+                Mock::given(method("GET"))
+                    .and(path(resource.clone()))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(event))
+                    .mount(&server)
+                    .await;
+            }
             Mock::given(method(verb))
                 .and(path(resource))
                 .respond_with(ResponseTemplate::new(status))
@@ -201,12 +212,9 @@ mod tests {
         }
         let config = config(&server);
         let nextcloud = Nextcloud::new(http::test_http(), &config.nextcloud);
-        let group = SourceGroup {
-            body: "body".to_string(),
-            hash: String::new(),
-            last_modified: Vec::new(),
-        };
-        let source = BTreeMap::from([("a".to_string(), group.clone()), ("b".to_string(), group)]);
+        let feed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\n\
+                    BEGIN:VEVENT\nUID:b\nEND:VEVENT\nEND:VCALENDAR";
+        let source = event_group::source_groups(&ical::parse(feed).unwrap(), None);
         let plan = Plan {
             uploads: vec!["a".to_string(), "b".to_string()],
             deletes: vec!["c".to_string(), "d".to_string()],

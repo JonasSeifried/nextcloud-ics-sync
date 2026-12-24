@@ -62,7 +62,7 @@ impl Config {
 
         Ok(Self {
             ics_url: parse_http_url("ICS_URL", &required(lookup, "ICS_URL")?)?,
-            ics_username: read(lookup, "ICS_USERNAME")?,
+            ics_username: read(lookup, "ICS_USERNAME")?.filter(|name| !name.is_empty()),
             ics_password: read(lookup, "ICS_PASSWORD")?,
             calendar_url: format!(
                 "{}/remote.php/dav/calendars/{}/{}/",
