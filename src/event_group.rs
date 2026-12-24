@@ -10,6 +10,8 @@ use crate::ical::{Component, Property};
 pub const SYNCED_PROPERTY: &str = "X-SYNCED";
 pub const FEED_PROPERTY: &str = "X-NC-ICS-SYNC-FEED";
 pub const HASH_PROPERTY: &str = "X-NC-ICS-SYNC-HASH";
+/// Repeats the key. A copy made in Nextcloud keeps it but gets a new UID, so it is not ours.
+pub const KEY_PROPERTY: &str = "X-NC-ICS-SYNC-KEY";
 
 /// Changing this makes every event upload again.
 const HASH_FORMAT: &str = "nextcloud-ics-sync/1";
@@ -92,7 +94,10 @@ pub fn server_groups(calendars: &[Component]) -> BTreeMap<String, ServerGroup> {
     }
     by_key
         .into_iter()
-        .map(|(key, events)| (key, server_group(&events)))
+        .map(|(key, events)| {
+            let group = server_group(&key, &events);
+            (key, group)
+        })
         .collect()
 }
 
@@ -127,7 +132,7 @@ fn source_group(
     }
 }
 
-fn server_group(events: &[&Component]) -> ServerGroup {
+fn server_group(key: &str, events: &[&Component]) -> ServerGroup {
     // An event without our hash was added on the server, so the group is not what we uploaded.
     let hashes: BTreeSet<_> = events
         .iter()
@@ -138,9 +143,14 @@ fn server_group(events: &[&Component]) -> ServerGroup {
         _ => None,
     };
     ServerGroup {
-        synced: events
-            .iter()
-            .any(|event| event.value(SYNCED_PROPERTY).is_some()),
+        synced: is_valid_key(key)
+            && events
+                .iter()
+                .any(|event| event.value(SYNCED_PROPERTY).is_some())
+            && events
+                .iter()
+                .filter_map(|event| event.value(KEY_PROPERTY))
+                .all(|original| original == key),
         feed_id: events
             .iter()
             .find_map(|event| event.value(FEED_PROPERTY))
@@ -176,12 +186,19 @@ fn outgoing_event(event: &Component, key: &str, feed_id: Option<&str>) -> Compon
     let mut event = without_invitations(event);
     event.lines.retain(|line| {
         let property = Property::parse(line);
-        ![SYNCED_PROPERTY, FEED_PROPERTY, HASH_PROPERTY, "UID"]
-            .iter()
-            .any(|name| property.is(name))
+        ![
+            SYNCED_PROPERTY,
+            FEED_PROPERTY,
+            HASH_PROPERTY,
+            KEY_PROPERTY,
+            "UID",
+        ]
+        .iter()
+        .any(|name| property.is(name))
     });
     event.lines.insert(0, format!("UID:{key}"));
     event.lines.push(format!("{SYNCED_PROPERTY}:TRUE"));
+    event.lines.push(format!("{KEY_PROPERTY}:{key}"));
     if let Some(feed_id) = feed_id {
         event
             .lines
@@ -312,6 +329,15 @@ fn hash_length(hasher: &mut Sha256, length: usize) {
 
 fn key_from_uid(uid: &str) -> String {
     urlencoding::encode(uid).replace("%2F", "-")
+}
+
+/// Whether we could have written this key. Keys end up in URLs, so anything else is never touched.
+fn is_valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.to_ascii_uppercase().contains("%2F")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~%".contains(&b))
 }
 
 /// Unescapes exactly like versions <= 1.0.1 did, quirks included: the keys must not change.
@@ -448,6 +474,7 @@ mod tests {
                 "UID:1",
                 "SUMMARY:x",
                 "X-SYNCED:TRUE",
+                "X-NC-ICS-SYNC-KEY:1",
                 hash_start,
                 &format!(" {hash_end}"),
                 "END:VEVENT",
@@ -462,7 +489,7 @@ mod tests {
     fn replaces_only_our_own_properties() {
         let group = group(&event(
             "UID:1\nx-synced;A=\"b:c\":FALSE\nX-SYNCED:2\nX-NC-ICS-SYNC-FEED:evil\n\
-             X-NC-ICS-SYNC-HASH:evil\nX-SYNCED-BY:keep\nCOMMENT:one\nCOMMENT:two\nCOMMENT:one\n\
+             X-NC-ICS-SYNC-HASH:evil\nX-NC-ICS-SYNC-KEY:evil\nX-SYNCED-BY:keep\nCOMMENT:one\nCOMMENT:two\nCOMMENT:one\n\
              BEGIN:VALARM\nUID:alarm\nX-SYNCED:nested\nBEGIN:X-SUB\nX-A:1\nEND:X-SUB\nEND:VALARM\n\
              BEGIN:VALARM\nACTION:AUDIO\nEND:VALARM",
         ));
@@ -476,6 +503,7 @@ mod tests {
                 "COMMENT:two",
                 "COMMENT:one",
                 "X-SYNCED:TRUE",
+                "X-NC-ICS-SYNC-KEY:1",
                 &format!("X-NC-ICS-SYNC-HASH:{}", group.hash),
             ]
         );
@@ -639,7 +667,7 @@ mod tests {
     fn hash_is_stable_between_releases() {
         assert_eq!(
             group(&event("UID:1\nSUMMARY:x")).hash,
-            "40f6e3712fc384d5edd331207458d22ea636aadf120887430d048d7f447bc5c0"
+            "5c3c371ab459412e1b6536bfdad2b136d1789603cb2e07e2e173cd2eea3e3eb2"
         );
     }
 
@@ -729,5 +757,21 @@ mod tests {
             assert!(group.synced);
             assert_eq!(group.hash, None);
         }
+    }
+
+    #[test]
+    fn copies_and_impossible_keys_are_not_synced() {
+        let synced = |uid: &str, extra: &str| {
+            let text = format!(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{uid}\nX-SYNCED:TRUE\n{extra}END:VEVENT\nEND:VCALENDAR\n"
+            );
+            server_groups(&crate::ical::parse(&text).unwrap())[uid].synced
+        };
+        assert!(synced("a%40b", ""));
+        assert!(synced("a%40b", "X-NC-ICS-SYNC-KEY:a%40b\n"));
+        assert!(!synced("copy", "X-NC-ICS-SYNC-KEY:a%40b\n"));
+        assert!(!synced("../other/event", ""));
+        assert!(!synced("..%2fother", ""));
+        assert!(!synced("a?b", ""));
     }
 }

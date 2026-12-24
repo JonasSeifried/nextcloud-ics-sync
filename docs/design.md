@@ -9,7 +9,7 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
 
 ## Rules
 
-1. **Lossless iCalendar.** Components keep their unfolded content lines verbatim. Nothing is invented (no generated
+1. **Lossless iCalendar.** Parse raw bytes (`parse_bytes`), since a fold may split a UTF-8 character. Components keep their unfolded content lines verbatim. Nothing is invented (no generated
    DTSTAMP or UID). A leading UTF-8 BOM is ignored; CRLF and LF are accepted. A body may hold several `VCALENDAR`
    blocks; all are merged. Unbalanced BEGIN/END, a truncated body, or no `VCALENDAR` at all is an error: a sync must
    never delete events because of a partial feed. Output uses CRLF and folds at 75 octets on UTF-8 boundaries.
@@ -26,12 +26,13 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
    sends `x-nc-scheduling: false`: events stored by 1.0.x lack the parameter, and replacing or deleting them would
    otherwise mail cancellations to all attendees.
 6. **Tags on every uploaded VEVENT.** `X-SYNCED:TRUE`; `X-NC-ICS-SYNC-FEED:<FEED_ID>` when FEED_ID is set;
-   `X-NC-ICS-SYNC-HASH:<hex>`. The feed's own copies of these three properties are removed first.
+   `X-NC-ICS-SYNC-KEY:<key>`; `X-NC-ICS-SYNC-HASH:<hex>`. The feed's own copies of these properties are removed first.
 7. **Hash.** SHA-256 over a format version plus the outgoing group (events and timezones), excluding DTSTAMP and the
    hash property, independent of property order. Never computed from server text.
 8. **Unchanged** means: the server group's hash equals ours, and the LAST-MODIFIED values of both groups are equal.
    The second check restores events that were edited in Nextcloud.
-9. **Ownership.** A server group is synced if a VEVENT has `X-SYNCED`. It is *ours* if it is synced and its feed tag
+9. **Ownership.** A server group is synced if a VEVENT has `X-SYNCED`, any key tag equals
+   the UID (a copy made in Nextcloud has a new UID), and the UID is a key we could have written. It is *ours* if it is synced and its feed tag
    equals our FEED_ID (both absent counts as equal).
    - Delete: only ours, when the key is absent from the feed.
    - Upload when the server has the key: ours -> compare; synced without feed tag while we have a FEED_ID -> adopt
