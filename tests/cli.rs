@@ -71,6 +71,9 @@ impl Respond for FakeNextcloud {
             return ResponseTemplate::new(state.feed_status)
                 .set_body_raw(state.feed_body.clone(), "text/calendar");
         }
+        if let Some(rest) = path.strip_prefix("/redirect") {
+            return ResponseTemplate::new(302).insert_header("location", rest);
+        }
         if path == "/moved/TOPSECRET-moved.ics" {
             return ResponseTemplate::new(200)
                 .set_body_raw(state.feed_body.clone(), "text/calendar");
@@ -111,6 +114,9 @@ impl Respond for FakeNextcloud {
             return response;
         }
         let response = match method {
+            "PUT" if header("if-none-match") == "*" && state.store.contains_key(key) => {
+                ResponseTemplate::new(412).set_body_raw(PRECONDITION_FAILED, "application/xml")
+            }
             "PUT" => {
                 let body = String::from_utf8(request.body.clone()).expect("PUT body is UTF-8");
                 state.put(key, body)
@@ -177,6 +183,15 @@ const NOT_FOUND: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
   <s:exception>Sabre\DAV\Exception\NotFound</s:exception>
   <s:message>Calendar object not found</s:message>
+</d:error>
+"#;
+
+/// Recorded from Nextcloud 33.0.12.
+const PRECONDITION_FAILED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+  <s:exception>Sabre\DAV\Exception\PreconditionFailed</s:exception>
+  <s:message>An If-None-Match header was specified, but the ETag matched (or * was specified).</s:message>
+  <s:header>If-None-Match</s:header>
 </d:error>
 "#;
 
@@ -776,6 +791,41 @@ async fn never_overwrites_a_user_event_with_the_same_uid() {
     assert_has_line(&events(&sim.stored("shared"))[0], "SUMMARY:mine");
 }
 
+/// The export does not show file names, so only the server can prevent this.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "known bug: needs If-None-Match on uploads of keys that are not in the export"]
+async fn never_overwrites_a_user_event_stored_under_our_name() {
+    let sim = Sim::new(&calendar(&(event("taken", "") + &event("x", "")))).await;
+    sim.store("taken", &event("own-uid", "SUMMARY:mine"));
+    let own = sim.stored("taken");
+
+    sim.sync().await;
+
+    assert_eq!(sim.stored("taken"), own);
+    assert_eq!(sim.keys(), ["taken", "x"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_made_in_nextcloud_belong_to_the_user() {
+    let sim = Sim::new(&calendar(&event("one", ""))).await;
+    sim.sync().await.ok();
+    let tag = value(&events(&sim.stored("one"))[0], "X-NC-ICS-SYNC-KEY");
+    assert_eq!(tag.as_deref(), Some("one"));
+    // A copy keeps all properties except the UID.
+    let copy = sim.stored("one").replace("UID:one", "UID:COPY-1");
+    sim.state().store.insert("COPY-1".to_string(), copy.clone());
+    sim.take_writes();
+
+    sim.sync().await.ok();
+    assert_eq!(sim.take_writes(), NO_WRITES);
+    sim.set_feed(&calendar(&event("two", "")));
+    sim.sync().await.ok();
+    sim.run(&["delete-synced-events"], &[]).await.ok();
+
+    assert_eq!(sim.keys(), ["COPY-1"]);
+    assert_eq!(sim.stored("COPY-1"), copy);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_feeds_share_a_calendar() {
     let feed_a = calendar(&(event("a1", "") + &event("a2", "") + &event("both", "SUMMARY:a")));
@@ -1118,6 +1168,54 @@ async fn missing_configuration_is_an_error() {
     for name in required {
         sim.sync_with(&[(name, "")]).await.failed().mentions(name);
     }
+    assert_eq!(sim.take_writes(), NO_WRITES);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_configuration_is_an_error() {
+    let sim = Sim::new(&calendar(&event("one", ""))).await;
+    let invalid = [
+        ("ICS_URL", "file:///TOPSECRET.ics"),
+        ("ICS_URL", "webcal://127.0.0.1/TOPSECRET.ics"),
+        ("CALENDAR_ID", "a/b"),
+        ("CALENDAR_ID", "work?x"),
+        ("CALENDAR_ID", "#"),
+        ("NEXTCLOUD_USERNAME", "alice/work"),
+        ("NEXTCLOUD_USERNAME", "a\\b"),
+        ("MAX_CONCURRENT_REQUESTS", "0"),
+        ("MAX_CONCURRENT_REQUESTS", "many"),
+        ("ALLOW_EMPTY_FEED", "maybe"),
+    ];
+    for (name, value) in invalid {
+        sim.sync_with(&[(name, value)])
+            .await
+            .failed()
+            .mentions(name);
+    }
+    assert_eq!(sim.take_writes(), NO_WRITES);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dotenv_file_is_read_and_must_be_valid() {
+    let sim = Sim::new(&calendar(&event("one", ""))).await;
+    let dotenv = sim.dir.path().join(".env");
+    std::fs::write(&dotenv, "FEED_ID=dotenv\n").unwrap();
+    sim.sync().await.ok();
+    let uploaded = &events(&sim.stored("one"))[0];
+    assert_has_line(uploaded, "X-NC-ICS-SYNC-FEED:dotenv");
+    sim.take_writes();
+
+    std::fs::write(&dotenv, "NAME=TOPSECRET with spaces\nFEED_ID=dotenv\n").unwrap();
+    sim.sync().await.failed().mentions(".env");
+    assert_eq!(sim.take_writes(), NO_WRITES);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nextcloud_redirects_are_not_followed() {
+    let sim = Sim::new(&calendar(&event("one", ""))).await;
+    let url = format!("{}/redirect", sim.server.uri());
+    let env = [("NEXTCLOUD_URL", url.as_str())];
+    sim.sync_with(&env).await.failed().mentions("302");
     assert_eq!(sim.take_writes(), NO_WRITES);
 }
 
