@@ -19,7 +19,7 @@ This is perfect for syncing read-only calendars from services like university sc
 
 ## Configuration
 
-The application is configured entirely through environment variables. You can place these in a `.env` file in the same directory as the executable.
+The application is configured entirely through environment variables. You can place these in a `.env` file in the working directory (or one of its parents). With cron, change to that directory first: `cd /path/to/config && /path/to/nextcloud-ics-sync`.
 
 | Variable                  | Required | Description                                                                                              |
 | ------------------------- | :------: | -------------------------------------------------------------------------------------------------------- |
@@ -32,7 +32,7 @@ The application is configured entirely through environment variables. You can pl
 | `ICS_PASSWORD`            |    No    | The password for basic authentication on the source ICS feed, if required.                               |
 | `FEED_ID`                 |    No    | Name of this feed, needed if several feeds share a calendar. Letters, digits, `.`, `_` and `-`.          |
 | `ALLOW_EMPTY_FEED`        |    No    | `true` lets an empty feed delete all its events. By default, this is an error.                           |
-| `MAX_CONCURRENT_REQUESTS` |    No    | Maximum number of simultaneous uploads or deletions (default `4`).                                       |
+| `MAX_CONCURRENT_REQUESTS` |    No    | Maximum number of simultaneous uploads or deletions (default `4`). Lower it if your server is overloaded. |
 | `RUST_LOG`                |    No    | Sets the logging level. E.g., `INFO`, `DEBUG`, `WARN`, `ERROR` (default).                                |
 
 Every variable except `RUST_LOG` can also be read from a file, e.g. a Docker secret: set `ICS_URL_FILE=/run/secrets/ics_url` instead of `ICS_URL`. Setting both is an error.
@@ -81,7 +81,7 @@ Once your `.env` file is fully configured, simply run the executable:
 
 The application will perform the sync and log its progress to the console (with `RUST_LOG=INFO`). The exit code is non-zero if anything failed.
 
-The feed always wins: if you edit a synced event in Nextcloud, the next sync overwrites it. Your own events, including copies of synced ones, are left alone.
+The feed always wins: if you edit a synced event in Nextcloud, the next sync overwrites it. Your own events, including copies of synced ones, are left alone (for copies from 1.0.x, see [Upgrading](#upgrading-from-10x)).
 
 ### 3. Automation
 
@@ -97,11 +97,23 @@ Before you change or remove a `FEED_ID`, run `./nextcloud-ics-sync delete` with 
 
 The first sync uploads all events once more. No invitations or cancellations are sent.
 
-If you also set a `FEED_ID`, events that are still in the feed are taken over. Older events that already left the feed are not. After the first sync with `FEED_ID`, remove them by running `./nextcloud-ics-sync delete` once **without** `FEED_ID`.
+Some things that used to be ignored are now errors:
+
+- An invalid line in `.env`, such as an unquoted value with spaces.
+- A `NEXTCLOUD_URL` that redirects, for example from `http` to `https`. Use the final URL.
+- An empty feed, see `ALLOW_EMPTY_FEED`.
+
+Version 1.0.x marked its events only with `X-SYNCED`. Copies of such events and invitations made from them carry the same mark, so they may be treated as synced and deleted if they are not in the feed. If you have any in this calendar, set a `FEED_ID` before the first sync with the new version: events without a feed name are then never deleted.
+
+With a `FEED_ID`, events that are still in the feed are taken over. Older events that already left the feed are not. Delete them by hand, or run `./nextcloud-ics-sync delete` once **without** `FEED_ID` after the first sync. This also deletes copies and invitations with the old mark.
+
+## Limitations
+
+If the calendar was shared with the sync user by someone else, Nextcloud hides private and shortens confidential events. Such events are uploaded once, but may not be updated or deleted afterwards. Use a calendar owned by the sync user to avoid this.
 
 ## Building from Source
 
-1.  Ensure you have the Rust toolchain installed.
+1.  Ensure you have the Rust toolchain installed (1.85 or newer).
 2.  Clone this repository.
 3.  Build the release executable:
     ```sh

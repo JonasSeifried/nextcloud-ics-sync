@@ -86,10 +86,7 @@ impl Http {
             if attempt == MAX_ATTEMPTS {
                 return finish(result);
             }
-            let delay = retry_after
-                .unwrap_or_default()
-                .min(MAX_RETRY_AFTER)
-                .max(backoff);
+            let delay = delay(retry_after, backoff);
             debug!("Attempt {attempt} failed, retrying in {delay:?}");
             tokio::time::sleep(delay).await;
             backoff *= 2;
@@ -121,7 +118,7 @@ async fn send_once(request: RequestBuilder, max_body: usize) -> reqwest::Result<
     let mut response = request.send().await?;
     let mut reply = Reply {
         status: response.status(),
-        retry_after: retry_after(&response),
+        retry_after: header(&response, RETRY_AFTER).and_then(parse_retry_after),
         etag: header(&response, ETAG).map(str::to_string),
         body: Vec::new(),
     };
@@ -142,13 +139,18 @@ fn header(response: &Response, name: HeaderName) -> Option<&str> {
     response.headers().get(name)?.to_str().ok()
 }
 
+fn delay(retry_after: Option<Duration>, backoff: Duration) -> Duration {
+    let requested = retry_after.unwrap_or_default().min(MAX_RETRY_AFTER);
+    requested.max(backoff)
+}
+
 fn is_temporary(status: StatusCode) -> bool {
     status.is_server_error() || matches!(status, StatusCode::LOCKED | StatusCode::TOO_MANY_REQUESTS)
 }
 
 /// The header holds either seconds or a date.
-fn retry_after(response: &Response) -> Option<Duration> {
-    let value = header(response, RETRY_AFTER)?.trim();
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
     }
@@ -318,6 +320,21 @@ mod tests {
             assert!(text.contains(expected), "{text}");
             assert!(!text.contains("secret"), "{text}");
         }
+    }
+
+    #[test]
+    fn delays() {
+        let seconds = Duration::from_secs;
+        assert_eq!(delay(None, seconds(1)), seconds(1));
+        assert_eq!(delay(Some(seconds(2)), seconds(1)), seconds(2));
+        assert_eq!(delay(Some(seconds(0)), seconds(1)), seconds(1));
+        assert_eq!(delay(Some(seconds(9999)), seconds(1)), MAX_RETRY_AFTER);
+
+        assert_eq!(parse_retry_after(" 7 "), Some(seconds(7)));
+        let date = httpdate::fmt_http_date(SystemTime::now() + seconds(100));
+        let parsed = parse_retry_after(&date).unwrap();
+        assert!(parsed > seconds(90) && parsed <= seconds(100));
+        assert_eq!(parse_retry_after("soon"), None);
     }
 
     #[test]

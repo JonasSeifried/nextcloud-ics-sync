@@ -14,12 +14,9 @@ use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply};
 use crate::ical;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-  <d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:propfind xmlns:d="DAV:">
     <d:prop>
-      <d:displayname/>
-      <cs:getctag/>
       <d:resourcetype/>
-      <d:owner/>
     </d:prop>
   </d:propfind>"#;
 

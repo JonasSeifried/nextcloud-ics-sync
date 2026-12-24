@@ -74,11 +74,15 @@ stored() { dav alice GET "feed/$1.ics" | tr -d '\r' | sed -e ':a' -e 'N' -e '$!b
 status_of() { dav alice GET "feed/$1.ics" | tail -n 1; }
 
 has() { # name text
-    stored "$1" | grep -qF -- "$2" || fail "$1 has no '$2': $(stored "$1")"
+    local text
+    text=$(stored "$1")
+    [[ $text == *"$2"* ]] || fail "$1 has no '$2': $text"
 }
 
 has_not() { # name text
-    if stored "$1" | grep -qF -- "$2"; then fail "$1 still has '$2'"; fi
+    local text
+    text=$(stored "$1")
+    [[ $text != *"$2"* ]] || fail "$1 still has '$2'"
 }
 
 # Changes with every write to the calendar.

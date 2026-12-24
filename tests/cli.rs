@@ -76,6 +76,11 @@ impl Respond for FakeNextcloud {
             return ResponseTemplate::new(302).insert_header("location", rest);
         }
         if path == "/moved/TOPSECRET-moved.ics" {
+            assert_eq!(
+                header("referer"),
+                "",
+                "reveals the feed URL to another host"
+            );
             return ResponseTemplate::new(200)
                 .set_body_raw(state.feed_body.clone(), "text/calendar");
         }
@@ -802,7 +807,10 @@ async fn never_overwrites_a_user_event_with_the_same_uid() {
     let sim = Sim::new(&calendar(&feed)).await;
     sim.store("shared", &event("shared", "SUMMARY:mine"));
 
-    sim.sync().await.ok();
+    let output = sim.sync().await.ok();
+    output
+        .mentions("Leaving shared alone")
+        .mentions("1 foreign");
     assert_eq!(sim.take_writes(), ["PUT x"]);
 
     sim.set_feed(&calendar(&event("x", "")));
@@ -986,7 +994,8 @@ async fn delete_of_a_missing_resource_is_skipped() {
     // Stored under another name, so stale.ics does not exist.
     sim.store("elsewhere", &event("stale", "X-SYNCED:TRUE"));
 
-    sim.sync().await.ok().mentions("WARN").mentions("stale");
+    let output = sim.sync().await.ok().mentions("WARN").mentions("stale");
+    output.mentions("1 uploaded, 0 deleted, 0 unchanged, 1 skipped");
 
     assert_eq!(sim.take_writes(), ["PUT one"]);
 }
@@ -1114,7 +1123,10 @@ async fn the_feed_url_never_reaches_the_output() {
     // `run` checks every output for the secrets, with RUST_LOG=debug unless changed.
     let sim = Sim::new(&calendar(&event("one", ""))).await;
     sim.sync().await.ok();
-    sim.sync_with(&[("RUST_LOG", "trace")]).await.ok();
+    let output = sim.sync_with(&[("RUST_LOG", "trace")]).await.ok();
+    for library in ["reqwest", "hyper"] {
+        assert!(!output.text.contains(library), "{}", output.text);
+    }
 
     let moved = "/moved/TOPSECRET-moved.ics?token=TOPSECRET";
     sim.state().feed_redirect = Some(moved.to_string());
@@ -1153,6 +1165,22 @@ async fn feed_credentials_are_used() {
     let env = [user, ("ICS_PASSWORD", "feed-secret")];
     sim.sync_with(&env).await.ok();
     assert_eq!(sim.keys(), ["one"]);
+
+    // Credentials in the URL work too, but the variables win.
+    let host = sim.feed_url().replace("http://", "");
+    let in_url = format!("http://feeduser:feed-secret@{host}");
+    for username in ["", "feeduser"] {
+        let env = [("ICS_URL", in_url.as_str()), ("ICS_USERNAME", username)];
+        let env = [env[0], env[1], ("ICS_PASSWORD", "feed-secret")];
+        sim.sync_with(&env).await.ok();
+    }
+    let wrong = format!("http://wrong:wrong@{host}");
+    let env = [
+        ("ICS_URL", wrong.as_str()),
+        user,
+        ("ICS_PASSWORD", "feed-secret"),
+    ];
+    sim.sync_with(&env).await.ok();
 }
 
 #[tokio::test(flavor = "multi_thread")]
