@@ -22,7 +22,9 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
 4. **Timezones.** Each upload includes exactly the VTIMEZONEs its events (nested alarms included) reference by TZID
    and that the feed defines, one per TZID.
 5. **No invitations.** Every ORGANIZER and ATTENDEE gets `SCHEDULE-AGENT=CLIENT` (replacing an existing value) so
-   that Nextcloud does not send invitation mail. Parameters may contain quoted `:` and `;`.
+   that Nextcloud does not send invitation mail. Parameters may contain quoted `:` and `;`. Every PUT and DELETE also
+   sends `x-nc-scheduling: false`: events stored by 1.0.x lack the parameter, and replacing or deleting them would
+   otherwise mail cancellations to all attendees.
 6. **Tags on every uploaded VEVENT.** `X-SYNCED:TRUE`; `X-NC-ICS-SYNC-FEED:<FEED_ID>` when FEED_ID is set;
    `X-NC-ICS-SYNC-HASH:<hex>`. The feed's own copies of these three properties are removed first.
 7. **Hash.** SHA-256 over a format version plus the outgoing group (events and timezones), excluding DTSTAMP and the
