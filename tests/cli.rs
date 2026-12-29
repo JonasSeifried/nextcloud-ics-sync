@@ -39,6 +39,8 @@ struct State {
     fail_always: HashMap<String, u16>,
     /// Bodies that replace the stored ones right after the tool has looked at them.
     change_after_check: HashMap<String, String>,
+    /// A proxy changes the If-Match header, so that it never matches.
+    breaks_if_match: bool,
     write_delay: Duration,
     writes: Vec<Write>,
 }
@@ -142,8 +144,9 @@ impl Respond for FakeNextcloud {
             return response;
         }
         let if_match = header("if-match");
-        let is_outdated = !if_match.is_empty()
-            && state.store.get(key).map(|body| etag(body)) != Some(if_match.to_string());
+        let current = state.store.get(key).map(|body| etag(body));
+        let is_outdated =
+            !if_match.is_empty() && (state.breaks_if_match || current != Some(if_match));
         let response = match method {
             _ if is_outdated => {
                 ResponseTemplate::new(412).set_body_raw(PRECONDITION_FAILED, "application/xml")
@@ -1103,10 +1106,32 @@ async fn never_overwrites_an_event_that_changes_during_the_sync() {
         let args: Vec<&str> = command.into_iter().collect();
         let output = sim.run(&args, &[("FEED_ID", feed_id)]).await.ok();
 
-        output.mentions("0 uploaded, 0 deleted, 0 unchanged, 1 skipped");
+        let output = output.mentions("0 uploaded, 0 deleted, 0 unchanged, 1 skipped");
+        output.mentions("the next sync tries again");
         assert_eq!(sim.take_writes().len(), 1, "the write was not attempted");
         assert_eq!(sim.stored("kept"), changed);
     }
+
+    // It is true that the next sync tries again.
+    sim.sync().await.ok().mentions("1 uploaded");
+    assert_has_line(&events(&sim.stored("kept"))[0], "SUMMARY:feed");
+}
+
+/// Would otherwise be skipped on every sync without anyone noticing.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_changes_of_an_unchanged_event_are_failures() {
+    let sim = Sim::new(&calendar(&(event("kept", "") + &event("new", "")))).await;
+    sim.store("kept", &event("kept", "X-SYNCED:TRUE"));
+    sim.store("stale", &event("stale", "X-SYNCED:TRUE"));
+    sim.state().breaks_if_match = true;
+
+    // Without RUST_LOG, as most users run it.
+    let output = sim.sync_with(&[("RUST_LOG", "")]).await.failed();
+
+    let output = output.mentions("1 uploaded, 0 deleted, 0 unchanged, 0 skipped, 0 foreign");
+    let output = output.mentions("Upload of kept failed: Nextcloud refused");
+    output.mentions("Deletion of stale failed: Nextcloud refused");
+    assert_eq!(sim.keys(), ["kept", "new", "stale"]);
 }
 
 // ------------------------------------------------------------------- execution

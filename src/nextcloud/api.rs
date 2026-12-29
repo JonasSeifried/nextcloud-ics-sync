@@ -33,6 +33,8 @@ const OBJECT_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 const MAX_ERROR_BODY_CHARS: usize = 500;
 const MISSING: &str = "already gone or stored under another name";
 const CHANGED: &str = "changed in Nextcloud in the meantime, the next sync tries again";
+const REFUSED: &str = "Nextcloud refused the change although the event is still the same. \
+     A proxy may be changing the If-Match header";
 
 /// After this many operations in a row that found the server unavailable, a small request checks whether
 /// it really is. If so, the rest is not attempted: retrying every event could take hours.
@@ -221,12 +223,16 @@ impl<'a> Nextcloud<'a> {
             .change_request(Method::PUT, &url)
             .header("Content-Type", "text/calendar; charset=utf-8")
             .body(event.body);
+        let mut checked_etag = None;
         if event.is_new {
             // The export does not show file names: an event with another UID may use ours.
             request = request.header("If-None-Match", "*");
         } else {
             match self.stored(&url, event.key, may_replace).await? {
-                Stored::Ours(etag) => request = request.header("If-Match", etag),
+                Stored::Ours(etag) => {
+                    request = request.header("If-Match", &etag);
+                    checked_etag = Some(etag);
+                }
                 Stored::Missing | Stored::Other => {
                     return Ok(Outcome::Skipped(
                         "the event is stored under another name or now belongs to another feed",
@@ -238,10 +244,12 @@ impl<'a> Nextcloud<'a> {
         let reply = self.http.send(request).await?;
         match reply.status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(Outcome::Done),
-            StatusCode::PRECONDITION_FAILED if event.is_new => Ok(Outcome::Skipped(
-                "already uploaded, or another event is stored under this name",
-            )),
-            StatusCode::PRECONDITION_FAILED => Ok(Outcome::Skipped(CHANGED)),
+            StatusCode::PRECONDITION_FAILED => match checked_etag {
+                Some(etag) => self.refused(&url, event.key, may_replace, &etag).await,
+                None => Ok(Outcome::Skipped(
+                    "already uploaded, or another event is stored under this name",
+                )),
+            },
             _ if is_uid_conflict(&reply) => Ok(Outcome::Skipped(
                 "an event with this UID is stored under another name",
             )),
@@ -253,11 +261,8 @@ impl<'a> Nextcloud<'a> {
         let Some(url) = resource_url(calendar_url, key) else {
             return Ok(Outcome::Skipped("the UID was not written by this tool"));
         };
-        let mut request = self
-            .change_request(Method::DELETE, &url)
-            .header("Schedule-Reply", "F");
-        match self.stored(&url, key, is_ours).await? {
-            Stored::Ours(etag) => request = request.header("If-Match", etag),
+        let etag = match self.stored(&url, key, is_ours).await? {
+            Stored::Ours(etag) => etag,
             Stored::Missing => return Ok(Outcome::Skipped(MISSING)),
             Stored::Other => {
                 return Ok(Outcome::Skipped(
@@ -265,14 +270,34 @@ impl<'a> Nextcloud<'a> {
                 ));
             }
             Stored::Unreadable(reason) => return Ok(Outcome::Failed(reason)),
-        }
+        };
+        let request = self
+            .change_request(Method::DELETE, &url)
+            .header("Schedule-Reply", "F")
+            .header("If-Match", &etag);
         let reply = self.http.send(request).await?;
         match reply.status {
             StatusCode::OK | StatusCode::NO_CONTENT => Ok(Outcome::Done),
             StatusCode::NOT_FOUND => Ok(Outcome::Skipped(MISSING)),
-            StatusCode::PRECONDITION_FAILED => Ok(Outcome::Skipped(CHANGED)),
+            StatusCode::PRECONDITION_FAILED => self.refused(&url, key, is_ours, &etag).await,
             _ => failed(&reply),
         }
+    }
+
+    /// Explains a 412. If the event is still the one we checked, the next sync would fail as well, so
+    /// this must not look like a harmless skip.
+    async fn refused(
+        &self,
+        url: &str,
+        key: &str,
+        may_change: fn(&ServerGroup, Option<&str>) -> bool,
+        checked_etag: &str,
+    ) -> Result<Outcome> {
+        Ok(match self.stored(url, key, may_change).await? {
+            Stored::Ours(etag) if etag == checked_etag => Outcome::Failed(REFUSED.to_string()),
+            Stored::Unreadable(reason) => Outcome::Failed(reason),
+            Stored::Ours(_) | Stored::Missing | Stored::Other => Outcome::Skipped(CHANGED),
+        })
     }
 
     /// Looks before replacing or deleting: the export does not show file names, so another event could
@@ -578,8 +603,14 @@ mod tests {
     #[tokio::test]
     async fn changes_only_the_event_it_has_seen() {
         let server = answering_writes(ResponseTemplate::new(412)).await;
-        assert_eq!(write(&server, "a", "body", false).await.skipped, 1);
-        assert_eq!(delete(&server, &["a"], 1).await.skipped, 1);
+        // The event never changes here, so the refusal is a failure.
+        for tally in [
+            write(&server, "a", "body", false).await,
+            delete(&server, &["a"], 1).await,
+        ] {
+            assert_eq!((tally.skipped, tally.failures.len()), (0, 1));
+            assert!(tally.failures[0].contains("If-Match"));
+        }
         for request in server.received_requests().await.unwrap() {
             if request.method.as_str() != "PROPFIND" {
                 assert_eq!(request.headers["if-match"], "\"tag\"");

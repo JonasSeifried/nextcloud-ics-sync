@@ -56,6 +56,8 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     changed in between, the event is "skipped". So is a PUT rejected because the UID exists under another name. A PUT
     for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
     Skips are warnings, not failures.
+    After a 412 for an `If-Match`, the tool fetches the event again. If its ETag is still the same, nothing changed and
+    every later sync would be refused too (a proxy alters the request), so this is a failure instead of a skip.
 12. **Secrets.** The feed URL is a secret: only scheme and host may appear in logs or errors, including text from
     reqwest and Debug output. Any variable `NAME` can be given as `NAME_FILE` (path to a file, trailing newline
     trimmed); setting both is an error.
