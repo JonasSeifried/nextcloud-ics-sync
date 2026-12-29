@@ -52,7 +52,7 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     it has this UID and that rule 9 still allows the change (another feed may have adopted it), and sends its ETag as
     `If-Match`. One PROPFIND returns the event (`calendar-data`) and the ETag (`getetag`), so both belong to the same
     version. The ETag header is not usable: proxies that compress responses change it (`W/"...-gzip"`). An answer
-    without ETag is a failure. If it is missing, is another event, or
+    without ETag is a failure. If the event is missing, is another one, or
     changed in between, the event is "skipped". So is a PUT rejected because the UID exists under another name. A PUT
     for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
     Skips are warnings, not failures.
@@ -61,3 +61,6 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
 12. **Secrets.** The feed URL is a secret: only scheme and host may appear in logs or errors, including text from
     reqwest and Debug output. Any variable `NAME` can be given as `NAME_FILE` (path to a file, trailing newline
     trimmed); setting both is an error.
+13. **Calendar list.** `fetch-calendars` shows only resources of type `cal:calendar`: no subscriptions, which are
+    read-only, and no inbox, outbox or trash bin. Nextcloud reports deleted calendars as normal ones unless the request
+    asks for more than the resource type, so it also asks for `nc:deleted-at`.

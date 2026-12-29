@@ -18,12 +18,12 @@ pub struct Response {
 }
 
 impl Response {
-    /// False for calendars in the trash bin.
-    pub fn is_available(&self) -> bool {
-        self.propstats.iter().all(|propstat| {
-            let resource_type = propstat.prop.resourcetype.as_ref();
-            resource_type.is_some_and(|kind| kind.calendar_deleted.is_none())
-        })
+    /// False for calendars in the trash bin, subscriptions and special folders such as the inbox.
+    pub fn is_calendar(&self) -> bool {
+        self.propstats
+            .iter()
+            .filter_map(|propstat| propstat.prop.resourcetype.as_ref())
+            .any(|kind| kind.calendar.is_some() && kind.calendar_deleted.is_none())
     }
 }
 
@@ -64,6 +64,9 @@ pub struct Prop {
 #[derive(Debug, Deserialize)]
 #[serde(rename = "d:resourcetype")]
 pub struct ResourceType {
+    #[serde(rename = "cal:calendar")]
+    pub calendar: Option<Empty>,
+
     #[serde(rename = "x1:deleted-calendar")]
     pub calendar_deleted: Option<Empty>,
 }

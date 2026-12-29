@@ -116,12 +116,14 @@ no_mails() {
 }
 
 # Runs the tool with only the given environment. Output goes to $work/log.
+# One request at a time: the SQLite database of the test server sometimes stays locked otherwise.
 tool() {
     (
         cd "$work"
         env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" NO_PROXY=127.0.0.1 RUST_LOG=info \
             NEXTCLOUD_URL="$entry" NEXTCLOUD_USERNAME=alice NEXTCLOUD_PASSWORD="$password" \
             CALENDAR_ID=feed ICS_URL="$feed/feed-e2e-secret.ics" \
+            MAX_CONCURRENT_REQUESTS=1 \
             "$binary" "$@"
     ) >"$work/log" 2>&1 || fail "the tool failed"
     if grep -q "e2e-secret" "$work/log"; then fail "the feed URL is in the output"; fi
@@ -212,6 +214,16 @@ dav alice DELETE feed/control.ics >/dev/null
 expect_mails 2 "Cancelled: "
 clear_mails
 pass "invitation, update and cancellation arrive"
+
+step "Fetch"
+dav alice MKCALENDAR trashed/ >/dev/null
+dav alice DELETE trashed/ >/dev/null
+tool fetch
+expect_log "Available Calendars: .*feed"
+for name in trashed trashbin inbox outbox; do
+    if grep -q "$name" "$work/log"; then fail "$name is listed: $(cat "$work/log")"; fi
+done
+pass "calendars are listed, without the deleted one and special folders"
 
 step "Create"
 event private "private" | calendar | put private

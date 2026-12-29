@@ -68,7 +68,7 @@ If you don't know the ID of the calendar you want to sync to, you can find it ea
 
 1.  Create a temporary `.env` file with your `NEXTCLOUD_*` credentials.
 1.  Run the application: `./nextcloud-ics-sync fetch`
-1.  The application will print a list of your available calendars and their corresponding IDs, like `Available Calendars: [personal,work,birthdays]`.
+1.  The application will print a list of your available calendars and their corresponding IDs, like `Available Calendars: [personal, work]`. Subscriptions and deleted calendars are left out.
 1.  Copy the desired ID into your final `.env` file as `CALENDAR_ID`.
 
 ### 2. Run the Sync
@@ -79,7 +79,9 @@ Once your `.env` file is fully configured, simply run the executable:
 ./nextcloud-ics-sync
 ```
 
-The application will perform the sync and log its progress to the console (with `RUST_LOG=INFO`). The exit code is non-zero if anything failed.
+The application will perform the sync and log its progress to the console (with `RUST_LOG=INFO`). The exit code is non-zero if anything failed. Skipped events are not failures.
+
+If an event changes in Nextcloud during the sync, it is skipped and the next sync tries again. If Nextcloud refuses a change although the event is still the same, that is a failure: `Nextcloud refused the change although the event is still the same`. Every sync would then fail for this event, most likely because a proxy in front of Nextcloud changes the `If-Match` header.
 
 The feed always wins: if you edit a synced event in Nextcloud, the next sync overwrites it. Your own events, including copies of synced ones, are left alone (for copies from 1.0.x, see [Upgrading](#upgrading-from-10x)).
 
@@ -102,6 +104,8 @@ Some things that used to be ignored are now errors:
 - An invalid line in `.env`, such as an unquoted value with spaces.
 - A `NEXTCLOUD_URL` that redirects, for example from `http` to `https`. Use the final URL.
 - An empty feed, see `ALLOW_EMPTY_FEED`.
+
+A failed upload or deletion no longer stops the sync. The rest is still done, all failures are listed at the end, and the exit code is non-zero.
 
 Version 1.0.x marked its events only with `X-SYNCED`. Copies of such events and invitations made from them carry the same mark, so they may be treated as synced and deleted if they are not in the feed. If you have any in this calendar, set a `FEED_ID` before the first sync with the new version: events without a feed name are then never deleted.
 

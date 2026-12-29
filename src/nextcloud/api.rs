@@ -15,10 +15,12 @@ use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply};
 use crate::ical;
 use crate::plan::{is_ours, may_replace};
 
+/// Without `deleted-at`, Nextcloud describes calendars in the trash bin as normal calendars.
 const CALENDARS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-  <d:propfind xmlns:d="DAV:">
+  <d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.com/ns">
     <d:prop>
       <d:resourcetype/>
+      <nc:deleted-at/>
     </d:prop>
   </d:propfind>"#;
 
@@ -107,7 +109,7 @@ impl<'a> Nextcloud<'a> {
         Ok(multistatus
             .responses
             .iter()
-            .filter(|response| response.is_available())
+            .filter(|response| response.is_calendar())
             .filter_map(|response| calendar_id(&response.href, username))
             .collect())
     }
@@ -779,10 +781,12 @@ mod tests {
         };
         let xml = format!(
             "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
-             xmlns:x1=\"http://nextcloud.com/ns\">{}{}{}</d:multistatus>",
+             xmlns:cal=\"urn:ietf:params:xml:ns:caldav\" \
+             xmlns:x1=\"http://nextcloud.com/ns\">{}{}{}{}</d:multistatus>",
             response("", "<d:collection/>"),
-            response("work/", "<d:collection/>"),
-            response("old/", "<x1:deleted-calendar/>"),
+            response("work/", "<d:collection/><cal:calendar/>"),
+            response("inbox/", "<d:collection/><cal:schedule-inbox/>"),
+            response("old/", "<d:collection/><x1:deleted-calendar/>"),
         );
         let server = answering(ResponseTemplate::new(207).set_body_string(xml)).await;
         let ids = Nextcloud::new(test_http(), &account(&server), None)

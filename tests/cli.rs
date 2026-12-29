@@ -93,7 +93,8 @@ impl Respond for FakeNextcloud {
             return ResponseTemplate::new(401);
         }
         if method == "PROPFIND" && path == HOME_PATH {
-            return ResponseTemplate::new(207).set_body_raw(PROPFIND_RESPONSE, "application/xml");
+            let body = calendar_list(std::str::from_utf8(&request.body).unwrap());
+            return ResponseTemplate::new(207).set_body_raw(body, "application/xml");
         }
         let Some(name) = path.strip_prefix(CALENDAR_PATH) else {
             return ResponseTemplate::new(404);
@@ -254,9 +255,60 @@ const PRECONDITION_FAILED: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </d:error>
 "#;
 
-/// Shortened from Nextcloud 33.0.12, plus a deleted calendar.
-const PROPFIND_RESPONSE: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" xmlns:cal="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href>/remote.php/dav/calendars/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:owner><d:href>/remote.php/dav/principals/users/alice/</d:href></d:owner></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:displayname/><cs:getctag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/calendars/alice/personal/</d:href><d:propstat><d:prop><d:displayname>Personal</d:displayname><cs:getctag>http://sabre.io/ns/sync/2</cs:getctag><d:resourcetype><d:collection/><cal:calendar/></d:resourcetype><d:owner><d:href>/remote.php/dav/principals/users/alice/</d:href></d:owner></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/calendars/alice/work/</d:href><d:propstat><d:prop><d:displayname>Work</d:displayname><cs:getctag>http://sabre.io/ns/sync/17</cs:getctag><d:resourcetype><d:collection/><cal:calendar/></d:resourcetype><d:owner><d:href>/remote.php/dav/principals/users/alice/</d:href></d:owner></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/calendars/alice/trashed-one/</d:href><d:propstat><d:prop><d:displayname>Old</d:displayname><cs:getctag>http://sabre.io/ns/sync/3</cs:getctag><d:resourcetype><d:collection/><x1:deleted-calendar xmlns:x1="http://nextcloud.com/ns"/></d:resourcetype><d:owner><d:href>/remote.php/dav/principals/users/alice/</d:href></d:owner></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/calendars/alice/inbox/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><cal:schedule-inbox/></d:resourcetype><d:owner><d:href>/remote.php/dav/principals/users/alice/</d:href></d:owner></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:displayname/><cs:getctag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
+/// Shaped like the answers of Nextcloud 33.0.12 for the calendars of a user. Only a property that no
+/// plugin knows makes it reveal which calendars are in the trash bin.
+fn calendar_list(request: &str) -> String {
+    let optional = ["d:displayname", "cs:getctag", "nc:deleted-at"];
+    let mut asked = optional.into_iter().filter(|name| request.contains(name));
+    let asked = asked.next();
+    let revealing = asked.is_some();
+    let entries = [
+        ("", "", false),
+        ("personal/", "<cal:calendar/>", true),
+        ("work/", "<cal:calendar/>", true),
+        (
+            "trashed-one/",
+            if revealing {
+                "<x1:deleted-calendar xmlns:x1=\"http://nextcloud.com/ns\"/>"
+            } else {
+                "<cal:calendar/>"
+            },
+            true,
+        ),
+        ("inbox/", "<cal:schedule-inbox/>", false),
+        ("outbox/", "<cal:schedule-outbox/>", false),
+        ("trashbin/", "", false),
+        ("subscription/", "<cs:subscribed/>", true),
+    ];
+    let mut out = String::from(
+        "<?xml version=\"1.0\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
+         xmlns:cal=\"urn:ietf:params:xml:ns:caldav\" xmlns:cs=\"http://calendarserver.org/ns/\" \
+         xmlns:nc=\"http://nextcloud.com/ns\">",
+    );
+    for (name, kind, has_details) in entries {
+        // Only deleted calendars have a deletion date.
+        let found = match asked {
+            Some("nc:deleted-at") => name == "trashed-one/",
+            _ => has_details,
+        };
+        let (value, missing) = match asked {
+            Some(property) if found => (format!("<{property}>x</{property}>"), String::new()),
+            Some(property) => {
+                let status = "<d:status>HTTP/1.1 404 Not Found</d:status>";
+                let missing = format!("<d:prop><{property}/></d:prop>{status}");
+                let missing = format!("<d:propstat>{missing}</d:propstat>");
+                (String::new(), missing)
+            }
+            None => (String::new(), String::new()),
+        };
+        out += &format!(
+            "<d:response><d:href>{HOME_PATH}{name}</d:href><d:propstat><d:prop>\
+             <d:resourcetype><d:collection/>{kind}</d:resourcetype>{value}</d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat>{missing}</d:response>"
+        );
+    }
+    out + "</d:multistatus>"
+}
 
 // ------------------------------------------------------------------- harness
 
@@ -1452,7 +1504,7 @@ async fn deletes_all_synced_events_on_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn lists_calendars() {
+async fn lists_only_calendars_that_can_be_synced_to() {
     let sim = Sim::new("").await;
     let only_nextcloud = [("ICS_URL", ""), ("CALENDAR_ID", ""), ("RUST_LOG", "")];
     for command in ["fetch-calendars", "fetch"] {
