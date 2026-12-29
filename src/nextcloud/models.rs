@@ -27,6 +27,16 @@ impl Response {
     }
 }
 
+impl Multistatus {
+    /// ETag and iCalendar data of the only object asked for.
+    pub fn into_object(self) -> Option<(String, String)> {
+        let propstats = self.responses.into_iter().flat_map(|r| r.propstats);
+        propstats
+            .filter_map(|propstat| propstat.prop.etag.zip(propstat.prop.calendar_data))
+            .find(|(etag, _)| !etag.is_empty())
+    }
+}
+
 // --------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +53,12 @@ pub struct Propstat {
 pub struct Prop {
     #[serde(rename = "d:resourcetype", default)]
     pub resourcetype: Option<ResourceType>,
+
+    #[serde(rename = "d:getetag", default)]
+    pub etag: Option<String>,
+
+    #[serde(rename = "cal:calendar-data", default)]
+    pub calendar_data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

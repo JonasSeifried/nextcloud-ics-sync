@@ -16,6 +16,24 @@ services:
     depends_on:
       - mailpit
 
+  # Compresses responses and then changes their ETag header, like the proxy of Nextcloud AIO.
+  caddy:
+    image: caddy:2.11.9-alpine
+    configs:
+      - source: caddy
+        target: /etc/caddy/Caddyfile
+
+  # Always asks for compressed responses and unpacks them for clients that did not, like Cloudflare.
+  proxy:
+    image: nginx:1.31.11-alpine
+    configs:
+      - source: nginx
+        target: /etc/nginx/conf.d/default.conf
+    ports:
+      - "127.0.0.1::80"
+    depends_on:
+      - caddy
+
   # Catches every mail Nextcloud sends, delivers none.
   mailpit:
     image: axllent/mailpit:v1.27.11
@@ -31,3 +49,23 @@ services:
     init: true
     ports:
       - "127.0.0.1::80"
+
+configs:
+  caddy:
+    content: |
+      :80 {
+        encode
+        reverse_proxy nextcloud:80
+      }
+  nginx:
+    content: |
+      server {
+        listen 80;
+        gunzip on;
+        location / {
+          proxy_pass http://caddy:80;
+          proxy_http_version 1.1;
+          proxy_set_header Host $$http_host;
+          proxy_set_header Accept-Encoding gzip;
+        }
+      }

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::debug;
-use reqwest::header::{ETAG, HeaderName, RETRY_AFTER};
+use reqwest::header::{HeaderName, RETRY_AFTER};
 use reqwest::{Client, IntoUrl, Method, RequestBuilder, Response, StatusCode, Url, redirect};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,7 +29,6 @@ pub struct Http {
 pub struct Reply {
     pub status: StatusCode,
     pub body: Vec<u8>,
-    pub etag: Option<String>,
     retry_after: Option<Duration>,
 }
 
@@ -119,7 +118,6 @@ async fn send_once(request: RequestBuilder, max_body: usize) -> reqwest::Result<
     let mut reply = Reply {
         status: response.status(),
         retry_after: header(&response, RETRY_AFTER).and_then(parse_retry_after),
-        etag: header(&response, ETAG).map(str::to_string),
         body: Vec::new(),
     };
     while let Some(chunk) = response.chunk().await? {

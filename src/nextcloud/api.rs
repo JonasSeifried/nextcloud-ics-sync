@@ -15,10 +15,18 @@ use crate::http::{DOWNLOAD_TIMEOUT, Http, Reply};
 use crate::ical;
 use crate::plan::{is_ours, may_replace};
 
-const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+const CALENDARS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <d:propfind xmlns:d="DAV:">
     <d:prop>
       <d:resourcetype/>
+    </d:prop>
+  </d:propfind>"#;
+
+const OBJECT_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+  <d:propfind xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+    <d:prop>
+      <d:getetag/>
+      <cal:calendar-data/>
     </d:prop>
   </d:propfind>"#;
 
@@ -59,8 +67,8 @@ pub struct Tally {
 
 /// What is stored under the file name of a key.
 enum Stored {
-    /// The event we may change, with its ETag if the server sends one.
-    Ours(Option<String>),
+    /// The event we may change, with its ETag.
+    Ours(String),
     Missing,
     Other,
     Unreadable(String),
@@ -84,7 +92,7 @@ impl<'a> Nextcloud<'a> {
     pub async fn calendar_ids(&self) -> Result<Vec<String>> {
         let Account { url, username, .. } = self.account;
         let calendars_url = format!("{url}/remote.php/dav/calendars/{username}/");
-        let request = self.propfind(&calendars_url, "1")?;
+        let request = self.propfind(&calendars_url, "1", CALENDARS_BODY)?;
         let xml = self
             .http
             .send(request)
@@ -198,7 +206,7 @@ impl<'a> Nextcloud<'a> {
     }
 
     async fn is_available(&self, calendar_url: &str) -> bool {
-        let Ok(request) = self.propfind(calendar_url, "0") else {
+        let Ok(request) = self.propfind(calendar_url, "0", CALENDARS_BODY) else {
             return false;
         };
         let reply = self.http.send(request).await;
@@ -218,8 +226,7 @@ impl<'a> Nextcloud<'a> {
             request = request.header("If-None-Match", "*");
         } else {
             match self.stored(&url, event.key, may_replace).await? {
-                Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
-                Stored::Ours(None) => {}
+                Stored::Ours(etag) => request = request.header("If-Match", etag),
                 Stored::Missing | Stored::Other => {
                     return Ok(Outcome::Skipped(
                         "the event is stored under another name or now belongs to another feed",
@@ -250,8 +257,7 @@ impl<'a> Nextcloud<'a> {
             .change_request(Method::DELETE, &url)
             .header("Schedule-Reply", "F");
         match self.stored(&url, key, is_ours).await? {
-            Stored::Ours(Some(etag)) => request = request.header("If-Match", etag),
-            Stored::Ours(None) => {}
+            Stored::Ours(etag) => request = request.header("If-Match", etag),
             Stored::Missing => return Ok(Outcome::Skipped(MISSING)),
             Stored::Other => {
                 return Ok(Outcome::Skipped(
@@ -271,13 +277,17 @@ impl<'a> Nextcloud<'a> {
 
     /// Looks before replacing or deleting: the export does not show file names, so another event could
     /// use this one. Another feed may also have adopted the event since the export.
+    ///
+    /// Asks for the ETag as a property: proxies that compress responses change the ETag header, for
+    /// example to `W/"...-gzip"`, and Nextcloud rejects such a value in `If-Match`.
     async fn stored(
         &self,
         url: &str,
         key: &str,
         may_change: fn(&ServerGroup, Option<&str>) -> bool,
     ) -> Result<Stored> {
-        let reply = self.http.send(self.request(Method::GET, url)).await?;
+        let request = self.propfind(url, "0", OBJECT_BODY)?;
+        let reply = self.http.send(request).await?;
         if reply.status == StatusCode::NOT_FOUND {
             return Ok(Stored::Missing);
         }
@@ -285,16 +295,22 @@ impl<'a> Nextcloud<'a> {
             check_available(&reply)?;
             return Ok(Stored::Unreadable(describe(&reply)));
         }
-        let is_ours = ical::parse_bytes(&reply.body).is_ok_and(|calendars| {
+        let object = serde_xml_rs::from_reader(reply.body.as_slice())
+            .ok()
+            .and_then(Multistatus::into_object);
+        let Some((etag, data)) = object else {
+            // Without an ETag, a change made in the meantime could be overwritten.
+            let reason = "Nextcloud did not return the stored event and its ETag";
+            return Ok(Stored::Unreadable(reason.to_string()));
+        };
+        let is_ours = ical::parse(&data).is_ok_and(|calendars| {
             let groups = server_groups(&calendars);
             groups
                 .get(key)
                 .is_some_and(|group| may_change(group, self.feed_id))
         });
         Ok(if is_ours {
-            // Nextcloud's ETags are strong, but proxies may mark them as weak, which would never match.
-            let etag = reply.etag.as_deref();
-            Stored::Ours(etag.map(|etag| etag.trim_start_matches("W/").to_string()))
+            Stored::Ours(etag)
         } else {
             Stored::Other
         })
@@ -306,12 +322,12 @@ impl<'a> Nextcloud<'a> {
         self.request(method, url).header("x-nc-scheduling", "false")
     }
 
-    fn propfind(&self, url: &str, depth: &str) -> Result<RequestBuilder> {
+    fn propfind(&self, url: &str, depth: &str, body: &'static str) -> Result<RequestBuilder> {
         Ok(self
             .request(Method::from_bytes(b"PROPFIND")?, url)
             .header("Depth", depth)
             .header("Content-Type", "application/xml")
-            .body(PROPFIND_BODY))
+            .body(body))
     }
 
     fn request(&self, method: Method, url: &str) -> RequestBuilder {
@@ -367,6 +383,20 @@ fn calendar_id(href: &str, username: &str) -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+/// Answer to the PROPFIND for a single event.
+#[cfg(test)]
+pub(crate) fn object_response(etag: &str, event: &str) -> wiremock::ResponseTemplate {
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+    wiremock::ResponseTemplate::new(207).set_body_string(format!(
+        "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+         xmlns:cal=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/cal/x.ics</d:href>\
+         <d:propstat><d:prop><d:getetag>{}</d:getetag><cal:calendar-data>{}</cal:calendar-data>\
+         </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>",
+        escape(etag),
+        escape(event)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,17 +423,18 @@ mod tests {
     }
 
     fn stored_event(uid: &str) -> ResponseTemplate {
-        ResponseTemplate::new(200)
-            .insert_header("ETag", "\"tag\"")
-            .set_body_string(format!(
-                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{uid}\nX-SYNCED:TRUE\nEND:VEVENT\nEND:VCALENDAR\n"
-            ))
+        // Folding and characters with a meaning in XML must survive.
+        let event = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:a <b> & \r\n  c\r\nUID:{uid}\r\n\
+             X-SYN\r\n CED:TRUE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        object_response("\"tag\"", &event)
     }
 
     /// Holds our event under every name and gives the same answer to all writes.
     async fn answering_writes(response: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(method("PROPFIND"))
             .respond_with(|request: &wiremock::Request| {
                 let name = request.url.path().rsplit('/').next().unwrap();
                 stored_event(name.trim_end_matches(".ics"))
@@ -461,7 +492,7 @@ mod tests {
         delete(&server, &["a"], 4).await;
 
         let mut requests = server.received_requests().await.unwrap();
-        requests.retain(|request| request.method.as_str() != "GET");
+        requests.retain(|request| request.method.as_str() != "PROPFIND");
         let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
         assert_eq!(methods, ["PUT", "PUT", "PUT", "DELETE", "DELETE", "DELETE"]);
         for request in requests {
@@ -507,7 +538,7 @@ mod tests {
     async fn one_failed_delete_does_not_stop_the_others() {
         let server = MockServer::start().await;
         for (name, status) in [("a", 403), ("b", 404), ("c", 204), ("d", 204)] {
-            Mock::given(method("GET"))
+            Mock::given(method("PROPFIND"))
                 .and(path(format!("/cal/{name}.ics")))
                 .respond_with(stored_event(name))
                 .mount(&server)
@@ -550,7 +581,7 @@ mod tests {
         assert_eq!(write(&server, "a", "body", false).await.skipped, 1);
         assert_eq!(delete(&server, &["a"], 1).await.skipped, 1);
         for request in server.received_requests().await.unwrap() {
-            if request.method.as_str() != "GET" {
+            if request.method.as_str() != "PROPFIND" {
                 assert_eq!(request.headers["if-match"], "\"tag\"");
             }
         }
@@ -559,10 +590,14 @@ mod tests {
     #[tokio::test]
     async fn never_changes_another_event_under_our_name() {
         let own = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\nEND:VCALENDAR";
+        let ours = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nX-SYNCED:TRUE\nEND:VEVENT\nEND:VCALENDAR";
         for (response, skipped) in [
             (stored_event("other"), 1),
-            (ResponseTemplate::new(200).set_body_string(own), 1),
-            (ResponseTemplate::new(200).set_body_string("<html>"), 1),
+            (object_response("\"tag\"", own), 1),
+            (object_response("\"tag\"", "no calendar"), 1),
+            // Not protected against changes in the meantime.
+            (object_response("", ours), 0),
+            (ResponseTemplate::new(200).set_body_string("<html>"), 0),
             (ResponseTemplate::new(404), 1),
             (ResponseTemplate::new(403), 0),
         ] {
@@ -575,7 +610,7 @@ mod tests {
                 assert_eq!(tally.failures.len(), 1 - skipped);
             }
             let requests = server.received_requests().await.unwrap();
-            assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+            assert!(requests.iter().all(|r| r.method.as_str() == "PROPFIND"));
         }
     }
 
@@ -625,7 +660,7 @@ mod tests {
     #[tokio::test]
     async fn finishes_running_requests_before_giving_up() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(method("PROPFIND"))
             .and(path("/cal/slow.ics"))
             .respond_with(stored_event("slow"))
             .mount(&server)
@@ -664,8 +699,8 @@ mod tests {
                 "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nX-SYNCED:TRUE\n{tag}END:VEVENT\nEND:VCALENDAR"
             );
             let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(event))
+            Mock::given(method("PROPFIND"))
+                .respond_with(object_response("\"tag\"", &event))
                 .mount(&server)
                 .await;
             for (verb, expected) in [("PUT", replace), ("DELETE", remove)] {
@@ -688,22 +723,6 @@ mod tests {
             let deletes = nextcloud.delete_all(&url, &["a".to_string()], 1).await;
             assert_eq!(deletes.done as u64, remove, "{stored:?} {ours:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn weak_etags_still_protect_the_event() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(stored_event("a").insert_header("ETag", "W/\"tag\""))
-            .mount(&server)
-            .await;
-        Mock::given(wiremock::matchers::header("If-Match", "\"tag\""))
-            .respond_with(ResponseTemplate::new(204))
-            .expect(2)
-            .mount(&server)
-            .await;
-        assert_eq!(write(&server, "a", "body", false).await.done, 1);
-        assert_eq!(delete(&server, &["a"], 1).await.done, 1);
     }
 
     #[tokio::test]

@@ -50,8 +50,9 @@ One-way mirror of an ICS feed into one Nextcloud calendar. Never touches events 
     Retry up to 3 attempts with backoff on connection errors, timeouts, 423, 429 and 5xx (honour Retry-After, capped at 30 s).
     The export does not show file names, so before replacing or deleting `{key}.ics` the tool fetches it, checks that
     it has this UID and that rule 9 still allows the change (another feed may have adopted it), and sends its ETag as
-    `If-Match`, without a weak marker added by a proxy. Without an ETag, which Nextcloud always sends, only the check
-    protects the event. If it is missing, is another event, or
+    `If-Match`. One PROPFIND returns the event (`calendar-data`) and the ETag (`getetag`), so both belong to the same
+    version. The ETag header is not usable: proxies that compress responses change it (`W/"...-gzip"`). An answer
+    without ETag is a failure. If it is missing, is another event, or
     changed in between, the event is "skipped". So is a PUT rejected because the UID exists under another name. A PUT
     for a key missing from the export sends `If-None-Match: *`; a 412 means the file name is taken and is "skipped".
     Skips are warnings, not failures.

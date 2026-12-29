@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test against a disposable Nextcloud. Needs Docker, curl and cargo.
 # Usage: tests/e2e/run.sh   (E2E_NEXTCLOUD_IMAGE selects another Nextcloud image)
+# The tool talks to Nextcloud through two proxies that change ETags. E2E_DIRECT=1 leaves them out.
 set -Eeuo pipefail
 trap 'echo "   error in line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -119,7 +120,7 @@ tool() {
     (
         cd "$work"
         env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" NO_PROXY=127.0.0.1 RUST_LOG=info \
-            NEXTCLOUD_URL="$nextcloud" NEXTCLOUD_USERNAME=alice NEXTCLOUD_PASSWORD="$password" \
+            NEXTCLOUD_URL="$entry" NEXTCLOUD_USERNAME=alice NEXTCLOUD_PASSWORD="$password" \
             CALENDAR_ID=feed ICS_URL="$feed/feed-e2e-secret.ics" \
             "$binary" "$@"
     ) >"$work/log" 2>&1 || fail "the tool failed"
@@ -186,6 +187,11 @@ nextcloud="http://$(compose port nextcloud 80)"
 mailpit="http://$(compose port mailpit 8025)"
 feed="http://$(compose port feed 80)"
 wait_for "$nextcloud/status.php" '"installed":true'
+entry=$nextcloud
+if [ -z "${E2E_DIRECT:-}" ]; then
+    entry="http://$(compose port proxy 80)"
+    wait_for "$entry/status.php" '"installed":true'
+fi
 wait_for "$mailpit/api/v1/messages" total
 for user in alice bob; do
     occ user:add --password-from-env "$user" >/dev/null
@@ -226,6 +232,13 @@ pass "events arrive, recurring event with its override"
 no_mails "create"
 if dav bob GET 'personal/?export' | grep -q "first title"; then fail "event reached bob"; fi
 pass "nothing appears in the calendar of the internal attendee"
+
+if [ "$entry" != "$nextcloud" ]; then
+    curl -s -o /dev/null -D - -u "alice:$password" \
+        "$entry/remote.php/dav/calendars/alice/feed/undated-1.ics" >"$work/headers"
+    grep -qi '^etag: W/".*-gzip"' "$work/headers" || fail "the proxies did not change the ETag"
+    pass "control: the proxies change the ETag header"
+fi
 
 step "Second sync"
 token=$(sync_token)

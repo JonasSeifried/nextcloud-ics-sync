@@ -215,9 +215,9 @@ mod tests {
                 let event = format!(
                     "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{name}\nX-SYNCED:TRUE\nEND:VEVENT\nEND:VCALENDAR"
                 );
-                Mock::given(method("GET"))
+                Mock::given(method("PROPFIND"))
                     .and(path(resource.clone()))
-                    .respond_with(ResponseTemplate::new(200).set_body_string(event))
+                    .respond_with(nextcloud::api::object_response("\"tag\"", &event))
                     .mount(&server)
                     .await;
             }

@@ -37,6 +37,8 @@ struct State {
     /// Answers used up before a PUT or DELETE of this key works: status and Retry-After.
     fail_next: HashMap<String, VecDeque<(u16, Option<u32>)>>,
     fail_always: HashMap<String, u16>,
+    /// Bodies that replace the stored ones right after the tool has looked at them.
+    change_after_check: HashMap<String, String>,
     write_delay: Duration,
     writes: Vec<Write>,
 }
@@ -48,6 +50,7 @@ struct Write {
     at: Instant,
     content_type: String,
     scheduling: String,
+    if_match: String,
 }
 
 struct FakeNextcloud(Arc<Mutex<State>>);
@@ -102,13 +105,23 @@ impl Respond for FakeNextcloud {
         let Some(key) = name.strip_suffix(".ics").filter(|k| !k.contains('/')) else {
             return ResponseTemplate::new(404);
         };
-        if method == "GET" {
-            return match state.store.get(key) {
-                Some(body) => ResponseTemplate::new(200)
-                    .insert_header("etag", etag(body))
-                    .set_body_raw(body.clone(), "text/calendar"),
-                None => ResponseTemplate::new(404).set_body_raw(NOT_FOUND, "application/xml"),
+        if method == "GET" || method == "PROPFIND" {
+            let Some(body) = state.store.get(key).cloned() else {
+                return ResponseTemplate::new(404).set_body_raw(NOT_FOUND, "application/xml");
             };
+            if let Some(changed) = state.change_after_check.remove(key) {
+                state.store.insert(key.to_string(), changed);
+            }
+            let etag = etag(&body);
+            if method == "PROPFIND" {
+                return ResponseTemplate::new(207)
+                    .set_body_raw(object_properties(path, &etag, &body), "application/xml");
+            }
+            // What arrives after Caddy has compressed the response and Cloudflare unpacked it.
+            let etag = format!("W/{}-gzip\"", etag.trim_end_matches('"'));
+            return ResponseTemplate::new(200)
+                .insert_header("etag", etag)
+                .set_body_raw(body, "text/calendar");
         }
         state.writes.push(Write {
             method: method.to_string(),
@@ -116,6 +129,7 @@ impl Respond for FakeNextcloud {
             at: Instant::now(),
             content_type: header("content-type"),
             scheduling: header("x-nc-scheduling"),
+            if_match: header("if-match"),
         });
         let delay = state.write_delay;
         let planned = state.fail_next.get_mut(key).and_then(VecDeque::pop_front);
@@ -172,6 +186,22 @@ fn etag(body: &str) -> String {
     let mut hasher = DefaultHasher::new();
     body.hash(&mut hasher);
     format!("\"{:x}\"", hasher.finish())
+}
+
+/// Shaped like the answer of Nextcloud 33.0.12.
+fn object_properties(path: &str, etag: &str, body: &str) -> String {
+    let escape = |text: &str| {
+        let text = text.replace('&', "&amp;").replace('"', "&quot;");
+        text.replace('<', "&lt;").replace('>', "&gt;")
+    };
+    format!(
+        "<?xml version=\"1.0\"?>\n<d:multistatus xmlns:d=\"DAV:\" \
+         xmlns:cal=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>{path}</d:href>\
+         <d:propstat><d:prop><d:getetag>{}</d:getetag><cal:calendar-data>{}</cal:calendar-data>\
+         </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>",
+        escape(etag),
+        escape(body)
+    )
 }
 
 /// Like Nextcloud: one VCALENDAR with the components of all objects, each timezone once.
@@ -984,6 +1014,99 @@ async fn a_broken_feed_changes_nothing() {
     sim.state().export_override = Some("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n".to_string());
     sim.sync().await.failed();
     assert_eq!(sim.take_writes(), NO_WRITES);
+}
+
+// ---------------------------------------------------- ETags changed by a proxy
+
+/// The fake server alters the ETag header like a compressing proxy, and accepts only the real one.
+#[track_caller]
+fn assert_all_writes_are_conditional(sim: &Sim) {
+    for write in &sim.state().writes {
+        let if_match = &write.if_match;
+        assert!(!if_match.is_empty(), "{} {}", write.method, write.key);
+        assert!(!if_match.contains("gzip"), "{if_match}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_events_behind_a_compressing_proxy() {
+    let feed = |text: &str| calendar(&event("one", &format!("SUMMARY:{text}")));
+    let sim = Sim::new(&feed("old")).await;
+    sim.sync().await.ok();
+    sim.take_writes();
+
+    sim.set_feed(&feed("new"));
+    let output = sim.sync().await.ok();
+    output.mentions("1 uploaded, 0 deleted, 0 unchanged, 0 skipped");
+    assert_has_line(&events(&sim.stored("one"))[0], "SUMMARY:new");
+    assert_all_writes_are_conditional(&sim);
+
+    // An event whose hash was removed in Nextcloud is uploaded again.
+    let hash = value(&events(&sim.stored("one"))[0], "X-NC-ICS-SYNC-HASH").unwrap();
+    sim.edit("one", &hash[hash.len() - 8..], "");
+    sim.sync().await.ok().mentions("1 uploaded");
+    sim.sync()
+        .await
+        .ok()
+        .mentions("0 uploaded, 0 deleted, 1 unchanged, 0 skipped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_over_events_of_1_0_1_behind_a_compressing_proxy() {
+    let sim = Sim::new(&calendar(&(event("a", "") + &event("b", "")))).await;
+    for uid in ["a", "b"] {
+        sim.store(uid, &event(uid, "X-SYNCED:TRUE"));
+    }
+    let env = [("FEED_ID", "uni")];
+
+    let output = sim.sync_with(&env).await.ok();
+    output.mentions("2 uploaded, 0 deleted, 0 unchanged, 0 skipped");
+    assert_all_writes_are_conditional(&sim);
+    for uid in ["a", "b"] {
+        assert_has_line(&events(&sim.stored(uid))[0], "X-NC-ICS-SYNC-FEED:uni");
+    }
+    let output = sim.sync_with(&env).await.ok();
+    output.mentions("0 uploaded, 0 deleted, 2 unchanged, 0 skipped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_events_behind_a_compressing_proxy() {
+    let sim = Sim::new(&calendar(&(event("a", "") + &event("b", "")))).await;
+    sim.store("private", &event("private", ""));
+    sim.sync().await.ok();
+    sim.take_writes();
+
+    sim.set_feed(&calendar(&event("b", "")));
+    let output = sim.sync().await.ok();
+    output.mentions("0 uploaded, 1 deleted, 1 unchanged, 0 skipped");
+    let output = sim.run(&["delete-synced-events"], &[]).await.ok();
+    output.mentions("1 deleted, 0 unchanged, 0 skipped");
+
+    assert_all_writes_are_conditional(&sim);
+    assert_eq!(sim.keys(), ["private"]);
+}
+
+/// Changed between the check and the write: neither an update, a takeover nor a delete may touch it.
+#[tokio::test(flavor = "multi_thread")]
+async fn never_overwrites_an_event_that_changes_during_the_sync() {
+    let sim = Sim::new(&calendar(&event("kept", "SUMMARY:feed"))).await;
+    for (command, feed_id) in [
+        (None, ""),
+        (None, "uni"),
+        (Some("delete-synced-events"), ""),
+    ] {
+        sim.store("kept", &event("kept", "X-SYNCED:TRUE"));
+        let changed = calendar(&event("kept", "X-SYNCED:TRUE\nSUMMARY:just changed"));
+        let hook = ("kept".to_string(), changed.clone());
+        sim.state().change_after_check = HashMap::from([hook]);
+
+        let args: Vec<&str> = command.into_iter().collect();
+        let output = sim.run(&args, &[("FEED_ID", feed_id)]).await.ok();
+
+        output.mentions("0 uploaded, 0 deleted, 0 unchanged, 1 skipped");
+        assert_eq!(sim.take_writes().len(), 1, "the write was not attempted");
+        assert_eq!(sim.stored("kept"), changed);
+    }
 }
 
 // ------------------------------------------------------------------- execution
